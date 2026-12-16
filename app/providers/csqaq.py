@@ -42,6 +42,33 @@ def _to_int(val: Any) -> int | None:
         return None
 
 
+def _infer_category(market_hash_name: str, name_cn: str = "") -> str:
+    """Infer simplified CS2 category label from English market hash name or Chinese name."""
+    h = market_hash_name or ""
+    cn = name_cn or ""
+    if "★" in h or "★" in cn:
+        if any(k in h for k in ("Gloves", "Wraps")) or any(k in cn for k in ("手套", "裹手")):
+            return "手套"
+        return "匕首"
+    if h.startswith("Sticker |") or "印花" in cn:
+        return "印花"
+    if "Case" in h or "武器箱" in cn:
+        return "武器箱"
+    if "Music Kit" in h or "音乐盒" in cn:
+        return "音乐盒"
+    if (
+        "Agent" in h
+        or "探员" in cn
+        or ("|" in h and any(tag in h for tag in ("SAS", "FBI", "GIGN", "Sabre", "Guerrilla", "SWAT", "Seal")))
+    ):
+        return "探员"
+    if any(w in h for w in ("AK-47", "M4A4", "M4A1-S", "AWP", "AUG", "SG 553", "FAMAS", "Galil AR", "SSG 08")):
+        return "步枪"
+    if any(w in h for w in ("USP-S", "Glock-18", "Desert Eagle", "P250", "Five-SeveN", "Tec-9", "CZ75-Auto", "P2000", "Dual Berettas", "R8 Revolver")):
+        return "手枪"
+    return "其他饰品"
+
+
 class CSQAQProvider(BaseProvider):
     """Adapter for CSQAQ Open API with 1.35s strict rate limiting & 429 retry."""
 
@@ -256,6 +283,100 @@ class CSQAQProvider(BaseProvider):
                 )
             )
         return points
+
+    async def fetch_good_id_page(self, page_index: int, page_size: int = 500) -> list[dict[str, Any]]:
+        """Fetch a page of CSQAQ good_id <-> market_hash_name mappings."""
+        payload = await self._request(
+            "POST",
+            "/api/v1/info/get_good_id",
+            json_body={"page_index": int(page_index), "page_size": int(page_size), "search": ""},
+        )
+        data_map = (payload.get("data") or {}).get("data") or {}
+        raw_items = (
+            list(data_map.values())
+            if isinstance(data_map, dict)
+            else (data_map if isinstance(data_map, list) else [])
+        )
+        results: list[dict[str, Any]] = []
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            gid = _to_int(entry.get("id"))
+            mhn = str(entry.get("market_hash_name") or "").strip()
+            name_cn = str(entry.get("name") or "").strip()
+            if gid and mhn:
+                results.append(
+                    {
+                        "csqaq_good_id": gid,
+                        "market_hash_name": mhn,
+                        "name_cn": name_cn,
+                    }
+                )
+        return results
+
+    async def fetch_rank_page_raw(self, page_index: int, page_size: int = 500) -> list[dict[str, Any]]:
+        """Fetch raw CSQAQ rank-list page containing multi-platform quotes."""
+        payload = await self._request(
+            "POST",
+            "/api/v1/info/get_rank_list",
+            json_body={
+                "page_index": int(page_index),
+                "page_size": int(page_size),
+                "show_recently_price": False,
+                "filter": {},
+            },
+        )
+        rows = (payload.get("data") or {}).get("data") or []
+        return [r for r in rows if isinstance(r, dict)]
+
+    def parse_rank_row(self, row: dict[str, Any], market_hash_name: str) -> MarketItemQuote | None:
+        """Convert one CSQAQ get_rank_list row + cached market_hash_name into MarketItemQuote."""
+        mhn = (market_hash_name or "").strip()
+        if not mhn:
+            return None
+
+        steam_sell_price = _to_float(row.get("steam_sell_price"))
+        uuyp_sell_num = _to_int(row.get("yyyp_sell_num"))
+        buff_sell_num = _to_int(row.get("buff_sell_num"))
+        steam_sell_num = _to_int(row.get("steam_sell_num"))
+
+        raw_uuyp_price = _to_float(row.get("yyyp_sell_price"))
+        raw_buff_price = _to_float(row.get("buff_sell_price"))
+        uuyp_sell_price = raw_uuyp_price if (uuyp_sell_num is None or uuyp_sell_num > 0) else None
+        buff_sell_price = raw_buff_price if (buff_sell_num is None or buff_sell_num > 0) else None
+
+        if steam_sell_price is None or steam_sell_price <= 1.0:
+            return None
+        if uuyp_sell_price is None and buff_sell_price is None:
+            return None
+        if (steam_sell_num or 0) <= 0 and (uuyp_sell_num or 0) <= 0 and (buff_sell_num or 0) <= 0:
+            return None
+
+        name_cn = str(row.get("name") or mhn).strip()
+        steam_buy_num = _to_int(row.get("steam_buy_num"))
+        turnover = _to_int(row.get("turnover_number"))
+        est_vol = turnover if (turnover and turnover > 0) else max(steam_buy_num or 0, min(400, (steam_sell_num or 0) // 3))
+
+        return MarketItemQuote(
+            market_hash_name=mhn,
+            name_cn=name_cn,
+            category=_infer_category(mhn, name_cn),
+            rarity=str(row.get("rarity_localized_name") or ""),
+            csqaq_good_id=_to_int(row.get("id")),
+            image_url=str(row.get("img") or "") or None,
+            steam_sell_price=steam_sell_price,
+            steam_buy_price=_to_float(row.get("steam_buy_price")),
+            steam_volume_24h=est_vol,
+            steam_buy_num=steam_buy_num,
+            uuyp_sell_price=uuyp_sell_price,
+            uuyp_sell_num=uuyp_sell_num,
+            buff_sell_price=buff_sell_price,
+            buff_sell_num=buff_sell_num,
+            change_1d_hint=_to_signed_float(row.get("sell_price_rate_1")),
+            change_7d_hint=_to_signed_float(row.get("sell_price_rate_7")),
+            change_30d_hint=_to_signed_float(row.get("sell_price_rate_30")),
+            source="csqaq",
+        )
 
     async def fetch_quotes(self, max_items: int = 10) -> list[MarketItemQuote]:
         """Fetch top curated items directly via CSQAQ when operating in standalone csqaq mode."""

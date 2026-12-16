@@ -22,6 +22,12 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "last_sync_message": "",
     "auto_start": "false",
     "minimize_to_tray": "true",
+    "catalog_target_items": "2000",
+    "sync_batch_size": "500",
+    "csqaq_page_cursor": "1",
+    "steamdt_batch_cursor": "0",
+    "last_synced_page": "0",
+    "total_sync_pages": "4",
 }
 
 
@@ -161,6 +167,13 @@ def init_db(db_path: str | Path | None = None) -> None:
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS csqaq_id_cache (
+                csqaq_good_id INTEGER PRIMARY KEY,
+                market_hash_name TEXT NOT NULL,
+                name_cn TEXT DEFAULT '',
+                updated_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS test_cases (
@@ -420,6 +433,95 @@ def fetch_item_detail(market_hash_name: str, db_path: str | Path | None = None) 
         return dict(row) if row else None
 
 
+def upsert_csqaq_id_cache(rows: list[dict[str, Any]], db_path: str | Path | None = None) -> None:
+    """Persist CSQAQ good_id -> market_hash_name mappings locally."""
+    if not rows:
+        return
+    now = utc_now_iso()
+    payload = [
+        {
+            "csqaq_good_id": int(r["csqaq_good_id"]),
+            "market_hash_name": str(r["market_hash_name"]).strip(),
+            "name_cn": str(r.get("name_cn") or "").strip(),
+            "updated_at": str(r.get("updated_at") or now),
+        }
+        for r in rows
+        if r.get("csqaq_good_id") and str(r.get("market_hash_name") or "").strip()
+    ]
+    if not payload:
+        return
+    with get_conn(db_path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO csqaq_id_cache (csqaq_good_id, market_hash_name, name_cn, updated_at)
+            VALUES (:csqaq_good_id, :market_hash_name, :name_cn, :updated_at)
+            ON CONFLICT(csqaq_good_id) DO UPDATE SET
+                market_hash_name = excluded.market_hash_name,
+                name_cn = COALESCE(NULLIF(excluded.name_cn, ''), csqaq_id_cache.name_cn),
+                updated_at = excluded.updated_at
+            """,
+            payload,
+        )
+
+
+def get_csqaq_id_map(good_ids: list[int] | None = None, db_path: str | Path | None = None) -> dict[int, str]:
+    """Fetch cached CSQAQ good_id -> market_hash_name lookup dictionary."""
+    with get_conn(db_path) as conn:
+        if good_ids is None:
+            rows = conn.execute("SELECT csqaq_good_id, market_hash_name FROM csqaq_id_cache").fetchall()
+            return {int(r["csqaq_good_id"]): str(r["market_hash_name"]) for r in rows}
+
+        clean_ids = sorted({int(gid) for gid in good_ids if gid})
+        if not clean_ids:
+            return {}
+        result: dict[int, str] = {}
+        chunk_size = 400
+        for idx in range(0, len(clean_ids), chunk_size):
+            chunk = clean_ids[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT csqaq_good_id, market_hash_name FROM csqaq_id_cache WHERE csqaq_good_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                result[int(r["csqaq_good_id"])] = str(r["market_hash_name"])
+        return result
+
+
+def fetch_steamdt_rotation_slice(
+    offset: int,
+    limit: int = 100,
+    db_path: str | Path | None = None,
+) -> tuple[list[dict[str, str]], int]:
+    """Return a deterministic slice of cached items for SteamDT rotating cross-checks."""
+    safe_limit = max(1, min(100, int(limit)))
+    with get_conn(db_path) as conn:
+        total_row = conn.execute("SELECT COUNT(*) AS cnt FROM items").fetchone()
+        total = int(total_row["cnt"]) if total_row else 0
+        if total == 0:
+            return [], 0
+        safe_offset = 0 if offset < 0 or offset >= total else int(offset)
+        rows = conn.execute(
+            """
+            SELECT market_hash_name, name_cn, category, rarity
+            FROM items
+            ORDER BY market_hash_name ASC
+            LIMIT ? OFFSET ?
+            """,
+            (safe_limit, safe_offset),
+        ).fetchall()
+        slice_items = [
+            {
+                "market_hash_name": str(r["market_hash_name"]),
+                "name_cn": str(r["name_cn"] or r["market_hash_name"]),
+                "category": str(r["category"] or ""),
+                "rarity": str(r["rarity"] or ""),
+            }
+            for r in rows
+        ]
+        return slice_items, total
+
+
 def fetch_candles_grouped(days: int = 30, db_path: str | Path | None = None) -> dict[str, list[dict[str, Any]]]:
     """Return recent history candles grouped by market_hash_name in ascending date order."""
     with get_conn(db_path) as conn:
@@ -563,6 +665,95 @@ def get_alert_rule(rule_id: int, db_path: str | Path | None = None) -> dict[str,
         return dict(row) if row else None
 
 
+def upsert_csqaq_id_cache(rows: list[dict[str, Any]], db_path: str | Path | None = None) -> None:
+    """Persist CSQAQ good_id -> market_hash_name mappings locally."""
+    if not rows:
+        return
+    now = utc_now_iso()
+    payload = [
+        {
+            "csqaq_good_id": int(r["csqaq_good_id"]),
+            "market_hash_name": str(r["market_hash_name"]).strip(),
+            "name_cn": str(r.get("name_cn") or "").strip(),
+            "updated_at": str(r.get("updated_at") or now),
+        }
+        for r in rows
+        if r.get("csqaq_good_id") and str(r.get("market_hash_name") or "").strip()
+    ]
+    if not payload:
+        return
+    with get_conn(db_path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO csqaq_id_cache (csqaq_good_id, market_hash_name, name_cn, updated_at)
+            VALUES (:csqaq_good_id, :market_hash_name, :name_cn, :updated_at)
+            ON CONFLICT(csqaq_good_id) DO UPDATE SET
+                market_hash_name = excluded.market_hash_name,
+                name_cn = COALESCE(NULLIF(excluded.name_cn, ''), csqaq_id_cache.name_cn),
+                updated_at = excluded.updated_at
+            """,
+            payload,
+        )
+
+
+def get_csqaq_id_map(good_ids: list[int] | None = None, db_path: str | Path | None = None) -> dict[int, str]:
+    """Fetch cached CSQAQ good_id -> market_hash_name lookup dictionary."""
+    with get_conn(db_path) as conn:
+        if good_ids is None:
+            rows = conn.execute("SELECT csqaq_good_id, market_hash_name FROM csqaq_id_cache").fetchall()
+            return {int(r["csqaq_good_id"]): str(r["market_hash_name"]) for r in rows}
+
+        clean_ids = sorted({int(gid) for gid in good_ids if gid})
+        if not clean_ids:
+            return {}
+        result: dict[int, str] = {}
+        chunk_size = 400
+        for idx in range(0, len(clean_ids), chunk_size):
+            chunk = clean_ids[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT csqaq_good_id, market_hash_name FROM csqaq_id_cache WHERE csqaq_good_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                result[int(r["csqaq_good_id"])] = str(r["market_hash_name"])
+        return result
+
+
+def fetch_steamdt_rotation_slice(
+    offset: int,
+    limit: int = 100,
+    db_path: str | Path | None = None,
+) -> tuple[list[dict[str, str]], int]:
+    """Return a deterministic slice of cached items for SteamDT rotating cross-checks."""
+    safe_limit = max(1, min(100, int(limit)))
+    with get_conn(db_path) as conn:
+        total_row = conn.execute("SELECT COUNT(*) AS cnt FROM items").fetchone()
+        total = int(total_row["cnt"]) if total_row else 0
+        if total == 0:
+            return [], 0
+        safe_offset = 0 if offset < 0 or offset >= total else int(offset)
+        rows = conn.execute(
+            """
+            SELECT market_hash_name, name_cn, category, rarity
+            FROM items
+            ORDER BY market_hash_name ASC
+            LIMIT ? OFFSET ?
+            """,
+            (safe_limit, safe_offset),
+        ).fetchall()
+        slice_items = [
+            {
+                "market_hash_name": str(r["market_hash_name"]),
+                "name_cn": str(r["name_cn"] or r["market_hash_name"]),
+                "category": str(r["category"] or ""),
+                "rarity": str(r["rarity"] or ""),
+            }
+            for r in rows
+        ]
+        return slice_items, total
+
+
 def delete_alert_rule(rule_id: int, db_path: str | Path | None = None) -> bool:
     """Delete an alert rule by ID."""
     with get_conn(db_path) as conn:
@@ -642,6 +833,95 @@ def get_holding(holding_id: int, db_path: str | Path | None = None) -> dict[str,
         return dict(row) if row else None
 
 
+def upsert_csqaq_id_cache(rows: list[dict[str, Any]], db_path: str | Path | None = None) -> None:
+    """Persist CSQAQ good_id -> market_hash_name mappings locally."""
+    if not rows:
+        return
+    now = utc_now_iso()
+    payload = [
+        {
+            "csqaq_good_id": int(r["csqaq_good_id"]),
+            "market_hash_name": str(r["market_hash_name"]).strip(),
+            "name_cn": str(r.get("name_cn") or "").strip(),
+            "updated_at": str(r.get("updated_at") or now),
+        }
+        for r in rows
+        if r.get("csqaq_good_id") and str(r.get("market_hash_name") or "").strip()
+    ]
+    if not payload:
+        return
+    with get_conn(db_path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO csqaq_id_cache (csqaq_good_id, market_hash_name, name_cn, updated_at)
+            VALUES (:csqaq_good_id, :market_hash_name, :name_cn, :updated_at)
+            ON CONFLICT(csqaq_good_id) DO UPDATE SET
+                market_hash_name = excluded.market_hash_name,
+                name_cn = COALESCE(NULLIF(excluded.name_cn, ''), csqaq_id_cache.name_cn),
+                updated_at = excluded.updated_at
+            """,
+            payload,
+        )
+
+
+def get_csqaq_id_map(good_ids: list[int] | None = None, db_path: str | Path | None = None) -> dict[int, str]:
+    """Fetch cached CSQAQ good_id -> market_hash_name lookup dictionary."""
+    with get_conn(db_path) as conn:
+        if good_ids is None:
+            rows = conn.execute("SELECT csqaq_good_id, market_hash_name FROM csqaq_id_cache").fetchall()
+            return {int(r["csqaq_good_id"]): str(r["market_hash_name"]) for r in rows}
+
+        clean_ids = sorted({int(gid) for gid in good_ids if gid})
+        if not clean_ids:
+            return {}
+        result: dict[int, str] = {}
+        chunk_size = 400
+        for idx in range(0, len(clean_ids), chunk_size):
+            chunk = clean_ids[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT csqaq_good_id, market_hash_name FROM csqaq_id_cache WHERE csqaq_good_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                result[int(r["csqaq_good_id"])] = str(r["market_hash_name"])
+        return result
+
+
+def fetch_steamdt_rotation_slice(
+    offset: int,
+    limit: int = 100,
+    db_path: str | Path | None = None,
+) -> tuple[list[dict[str, str]], int]:
+    """Return a deterministic slice of cached items for SteamDT rotating cross-checks."""
+    safe_limit = max(1, min(100, int(limit)))
+    with get_conn(db_path) as conn:
+        total_row = conn.execute("SELECT COUNT(*) AS cnt FROM items").fetchone()
+        total = int(total_row["cnt"]) if total_row else 0
+        if total == 0:
+            return [], 0
+        safe_offset = 0 if offset < 0 or offset >= total else int(offset)
+        rows = conn.execute(
+            """
+            SELECT market_hash_name, name_cn, category, rarity
+            FROM items
+            ORDER BY market_hash_name ASC
+            LIMIT ? OFFSET ?
+            """,
+            (safe_limit, safe_offset),
+        ).fetchall()
+        slice_items = [
+            {
+                "market_hash_name": str(r["market_hash_name"]),
+                "name_cn": str(r["name_cn"] or r["market_hash_name"]),
+                "category": str(r["category"] or ""),
+                "rarity": str(r["rarity"] or ""),
+            }
+            for r in rows
+        ]
+        return slice_items, total
+
+
 def create_holding(data: dict[str, Any], db_path: str | Path | None = None) -> dict[str, Any]:
     """Create a new holding entry."""
     with get_conn(db_path) as conn:
@@ -719,6 +999,95 @@ def get_test_case(case_id: int, db_path: str | Path | None = None) -> dict[str, 
     with get_conn(db_path) as conn:
         row = conn.execute("SELECT * FROM test_cases WHERE id = ?", (case_id,)).fetchone()
         return dict(row) if row else None
+
+
+def upsert_csqaq_id_cache(rows: list[dict[str, Any]], db_path: str | Path | None = None) -> None:
+    """Persist CSQAQ good_id -> market_hash_name mappings locally."""
+    if not rows:
+        return
+    now = utc_now_iso()
+    payload = [
+        {
+            "csqaq_good_id": int(r["csqaq_good_id"]),
+            "market_hash_name": str(r["market_hash_name"]).strip(),
+            "name_cn": str(r.get("name_cn") or "").strip(),
+            "updated_at": str(r.get("updated_at") or now),
+        }
+        for r in rows
+        if r.get("csqaq_good_id") and str(r.get("market_hash_name") or "").strip()
+    ]
+    if not payload:
+        return
+    with get_conn(db_path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO csqaq_id_cache (csqaq_good_id, market_hash_name, name_cn, updated_at)
+            VALUES (:csqaq_good_id, :market_hash_name, :name_cn, :updated_at)
+            ON CONFLICT(csqaq_good_id) DO UPDATE SET
+                market_hash_name = excluded.market_hash_name,
+                name_cn = COALESCE(NULLIF(excluded.name_cn, ''), csqaq_id_cache.name_cn),
+                updated_at = excluded.updated_at
+            """,
+            payload,
+        )
+
+
+def get_csqaq_id_map(good_ids: list[int] | None = None, db_path: str | Path | None = None) -> dict[int, str]:
+    """Fetch cached CSQAQ good_id -> market_hash_name lookup dictionary."""
+    with get_conn(db_path) as conn:
+        if good_ids is None:
+            rows = conn.execute("SELECT csqaq_good_id, market_hash_name FROM csqaq_id_cache").fetchall()
+            return {int(r["csqaq_good_id"]): str(r["market_hash_name"]) for r in rows}
+
+        clean_ids = sorted({int(gid) for gid in good_ids if gid})
+        if not clean_ids:
+            return {}
+        result: dict[int, str] = {}
+        chunk_size = 400
+        for idx in range(0, len(clean_ids), chunk_size):
+            chunk = clean_ids[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT csqaq_good_id, market_hash_name FROM csqaq_id_cache WHERE csqaq_good_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                result[int(r["csqaq_good_id"])] = str(r["market_hash_name"])
+        return result
+
+
+def fetch_steamdt_rotation_slice(
+    offset: int,
+    limit: int = 100,
+    db_path: str | Path | None = None,
+) -> tuple[list[dict[str, str]], int]:
+    """Return a deterministic slice of cached items for SteamDT rotating cross-checks."""
+    safe_limit = max(1, min(100, int(limit)))
+    with get_conn(db_path) as conn:
+        total_row = conn.execute("SELECT COUNT(*) AS cnt FROM items").fetchone()
+        total = int(total_row["cnt"]) if total_row else 0
+        if total == 0:
+            return [], 0
+        safe_offset = 0 if offset < 0 or offset >= total else int(offset)
+        rows = conn.execute(
+            """
+            SELECT market_hash_name, name_cn, category, rarity
+            FROM items
+            ORDER BY market_hash_name ASC
+            LIMIT ? OFFSET ?
+            """,
+            (safe_limit, safe_offset),
+        ).fetchall()
+        slice_items = [
+            {
+                "market_hash_name": str(r["market_hash_name"]),
+                "name_cn": str(r["name_cn"] or r["market_hash_name"]),
+                "category": str(r["category"] or ""),
+                "rarity": str(r["rarity"] or ""),
+            }
+            for r in rows
+        ]
+        return slice_items, total
 
 
 def create_test_case(data: dict[str, Any], db_path: str | Path | None = None) -> dict[str, Any]:

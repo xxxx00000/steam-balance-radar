@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+import math
 from typing import Any
 
 from app import db
@@ -14,10 +15,11 @@ from app.services.steam_fee import calc_knife_ratio
 
 
 def _merge_quote(base: MarketItemQuote, extra: MarketItemQuote) -> MarketItemQuote:
-    """Merge CSQAQ enrichment (image, good_id, 30d hints, candles) onto a SteamDT quote."""
+    """Merge extra provider enrichment (IDs, C5/CSQAQ prices, image, 30d hints, candles) onto a quote."""
     base.csqaq_good_id = extra.csqaq_good_id or base.csqaq_good_id
     base.uuyp_id = base.uuyp_id or extra.uuyp_id
     base.buff_id = base.buff_id or extra.buff_id
+    base.c5_id = base.c5_id or extra.c5_id
     base.image_url = extra.image_url or base.image_url
     base.category = base.category or extra.category
     base.rarity = base.rarity or extra.rarity
@@ -31,6 +33,10 @@ def _merge_quote(base: MarketItemQuote, extra: MarketItemQuote) -> MarketItemQuo
     base.uuyp_sell_num = base.uuyp_sell_num or extra.uuyp_sell_num
     base.buff_sell_price = base.buff_sell_price or extra.buff_sell_price
     base.buff_sell_num = base.buff_sell_num or extra.buff_sell_num
+    base.c5_sell_price = base.c5_sell_price or extra.c5_sell_price
+    base.c5_sell_num = base.c5_sell_num or extra.c5_sell_num
+    base.eco_sell_price = base.eco_sell_price or extra.eco_sell_price
+    base.eco_sell_num = base.eco_sell_num or extra.eco_sell_num
     base.change_1d_hint = extra.change_1d_hint if extra.change_1d_hint is not None else base.change_1d_hint
     base.change_7d_hint = extra.change_7d_hint if extra.change_7d_hint is not None else base.change_7d_hint
     base.change_30d_hint = extra.change_30d_hint if extra.change_30d_hint is not None else base.change_30d_hint
@@ -238,31 +244,131 @@ async def enrich_single_item_from_csqaq(market_hash_name: str) -> bool:
     return True
 
 
+def _parse_int_setting(settings: dict[str, str], key: str, default: int, lo: int, hi: int) -> int:
+    """Safely parse and clamp an integer setting."""
+    raw = str(settings.get(key, "")).strip()
+    if not raw:
+        return default
+    try:
+        val = int(float(raw))
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, val))
+
+
+async def _fetch_csqaq_rolling_batch(csqaq_token: str, page_index: int, batch_size: int) -> list[MarketItemQuote]:
+    """Fetch one CSQAQ rank page and resolve missing market_hash_name mappings via cached get_good_id."""
+    provider = CSQAQProvider(csqaq_token)
+    raw_rows = await provider.fetch_rank_page_raw(page_index=page_index, page_size=batch_size)
+    if not raw_rows:
+        return []
+
+    good_ids = [int(r["id"]) for r in raw_rows if r.get("id")]
+    id_map = db.get_csqaq_id_map(good_ids)
+    missing = [gid for gid in good_ids if gid not in id_map]
+    if missing:
+        id_rows = await provider.fetch_good_id_page(page_index=page_index, page_size=batch_size)
+        if id_rows:
+            db.upsert_csqaq_id_cache(id_rows)
+            for item in id_rows:
+                id_map[int(item["csqaq_good_id"])] = str(item["market_hash_name"])
+
+    quotes: list[MarketItemQuote] = []
+    for row in raw_rows:
+        gid_raw = row.get("id")
+        if not gid_raw:
+            continue
+        gid = int(gid_raw)
+        mhn = id_map.get(gid)
+        if not mhn:
+            continue
+        parsed = provider.parse_rank_row(row, mhn)
+        if parsed is not None:
+            quotes.append(parsed)
+    return quotes
+
+
 async def sync_market_data(jitter: bool = False, enrich_limit: int = 6) -> dict[str, Any]:
-    """Sync market quotes using the active provider_mode setting."""
+    """Sync market quotes using rolling multi-batch local caching and periodic refresh."""
     settings = db.get_all_settings()
     mode = settings.get("provider_mode", "demo")
     csqaq_token = settings.get("csqaq_token", "").strip()
     steamdt_key = settings.get("steamdt_api_key", "").strip()
     now = db.utc_now_iso()
 
+    catalog_target = _parse_int_setting(settings, "catalog_target_items", 2000, 100, 5000)
+    batch_size = _parse_int_setting(settings, "sync_batch_size", 500, 100, 500)
+    total_pages = max(1, math.ceil(catalog_target / batch_size))
+    raw_cursor = _parse_int_setting(settings, "csqaq_page_cursor", 1, 1, 1000)
+    current_page = raw_cursor if 1 <= raw_cursor <= total_pages else 1
+    next_page = current_page
+    steamdt_cursor = _parse_int_setting(settings, "steamdt_batch_cursor", 0, 0, 1000000)
+    next_steamdt_cursor = steamdt_cursor
+
     try:
         quotes: list[MarketItemQuote] = []
         enriched = 0
+        steamdt_note = ""
+        used_rolling_csqaq = False
 
         if mode == "demo":
             quotes = await DemoProvider(jitter=jitter).fetch_quotes()
         elif mode == "csqaq":
-            quotes = await CSQAQProvider(csqaq_token).fetch_quotes(max_items=10)
+            quotes = await _fetch_csqaq_rolling_batch(csqaq_token, current_page, batch_size)
+            if not quotes and current_page > 1:
+                current_page = 1
+                quotes = await _fetch_csqaq_rolling_batch(csqaq_token, 1, batch_size)
+            next_page = 1 if current_page >= total_pages else current_page + 1
+            used_rolling_csqaq = True
+            if quotes:
+                enriched = await _enrich_quotes_with_csqaq(quotes, csqaq_token, enrich_limit=enrich_limit)
         elif mode == "steamdt":
-            quotes = await SteamDTProvider(steamdt_key).fetch_quotes()
+            db_total = db.count_items()
+            slice_items: list[dict[str, str]] | None = None
+            total_pool = db_total
+            if db_total >= 100:
+                slice_items, total_pool = db.fetch_steamdt_rotation_slice(steamdt_cursor, 100)
+            quotes = await SteamDTProvider(steamdt_key).fetch_quotes(watch_items=slice_items)
+            step = len(slice_items) if slice_items else len(quotes)
+            if total_pool > 0:
+                next_steamdt_cursor = (steamdt_cursor + max(1, step)) % total_pool
         elif mode == "hybrid":
+            if not steamdt_key and not csqaq_token:
+                raise ValueError("混合模式至少需要配置 CSQAQ ApiToken 或 SteamDT API_KEY")
+
+            quotes_by_hash: dict[str, MarketItemQuote] = {}
+            if csqaq_token:
+                batch_quotes = await _fetch_csqaq_rolling_batch(csqaq_token, current_page, batch_size)
+                if not batch_quotes and current_page > 1:
+                    current_page = 1
+                    batch_quotes = await _fetch_csqaq_rolling_batch(csqaq_token, 1, batch_size)
+                for q in batch_quotes:
+                    quotes_by_hash[q.market_hash_name] = q
+                next_page = 1 if current_page >= total_pages else current_page + 1
+                used_rolling_csqaq = True
+
             if steamdt_key:
+                db_total = db.count_items()
+                slice_items = None
+                total_pool = db_total
+                if db_total >= 100 and steamdt_cursor > 0:
+                    slice_items, total_pool = db.fetch_steamdt_rotation_slice(steamdt_cursor, 100)
+                elif db_total >= 100 and not csqaq_token:
+                    slice_items, total_pool = db.fetch_steamdt_rotation_slice(steamdt_cursor, 100)
                 try:
-                    quotes = await SteamDTProvider(steamdt_key).fetch_quotes()
+                    sdt_quotes = await SteamDTProvider(steamdt_key).fetch_quotes(watch_items=slice_items)
+                    for sq in sdt_quotes:
+                        if sq.market_hash_name in quotes_by_hash:
+                            _merge_quote(quotes_by_hash[sq.market_hash_name], sq)
+                        else:
+                            quotes_by_hash[sq.market_hash_name] = sq
+                    step = len(slice_items) if slice_items else len(sdt_quotes)
+                    denom = max(1, total_pool or len(quotes_by_hash))
+                    next_steamdt_cursor = (steamdt_cursor + max(1, step)) % denom
                 except SteamDTRateLimitError as rate_exc:
-                    # Keep cached DB snapshots if SteamDT batch is within 65s cooldown
-                    if db.count_items() > 0:
+                    if quotes_by_hash:
+                        steamdt_note = "（SteamDT 冷却中，已优先完成本批 CSQAQ 缓存）"
+                    elif db.count_items() > 0:
                         msg = str(rate_exc)
                         db.update_settings(
                             {
@@ -272,29 +378,53 @@ async def sync_market_data(jitter: bool = False, enrich_limit: int = 6) -> dict[
                             }
                         )
                         return {"ok": True, "mode": mode, "synced_count": 0, "message": msg}
-                    raise
-                if csqaq_token:
-                    enriched = await _enrich_quotes_with_csqaq(quotes, csqaq_token, enrich_limit=enrich_limit)
-            elif csqaq_token:
-                quotes = await CSQAQProvider(csqaq_token).fetch_quotes(max_items=10)
-            else:
-                raise ValueError("混合模式至少需要配置 CSQAQ ApiToken 或 SteamDT API_KEY")
+                    else:
+                        raise
+
+            quotes = list(quotes_by_hash.values())
+            if csqaq_token and quotes:
+                enriched = await _enrich_quotes_with_csqaq(quotes, csqaq_token, enrich_limit=enrich_limit)
         else:
             quotes = await DemoProvider(jitter=jitter).fetch_quotes()
 
         count = _persist_quotes(quotes)
         if mode != "demo" and count > 0:
             db.clear_demo_market_data()
-        extra_note = f"（已补全 {enriched} 件 CSQAQ 高清图与 30 日历史走势）" if enriched > 0 else ""
-        msg = f"已从 {mode} 同步 {count} 件饰品实时行情{extra_note}"
-        db.update_settings(
-            {
-                "last_sync_at": now,
-                "last_sync_status": "ok",
-                "last_sync_message": msg,
-            }
-        )
-        return {"ok": True, "mode": mode, "synced_count": count, "enriched_count": enriched, "message": msg}
+        cached_total = db.count_items()
+
+        settings_updates: dict[str, str] = {
+            "last_sync_at": now,
+            "last_sync_status": "ok",
+            "steamdt_batch_cursor": str(next_steamdt_cursor),
+            "total_sync_pages": str(total_pages),
+        }
+
+        if used_rolling_csqaq:
+            settings_updates["csqaq_page_cursor"] = str(next_page)
+            settings_updates["last_synced_page"] = str(current_page)
+            kline_note = f"；已补全 {enriched} 件 30 日 K 线" if enriched > 0 else ""
+            msg = (
+                f"第 {current_page}/{total_pages} 批已缓存在本地：本次写入 {count} 件"
+                f"（本地累计 {cached_total} / 目标 {catalog_target} 件），下次将自动拉取第 {next_page} 批"
+                f"{kline_note}{steamdt_note}"
+            )
+        else:
+            extra_note = f"（已补全 {enriched} 件 CSQAQ 高清图与 30 日历史走势）" if enriched > 0 else ""
+            msg = f"已从 {mode} 同步 {count} 件饰品实时行情（本地共 {cached_total} 件）{extra_note}"
+
+        settings_updates["last_sync_message"] = msg
+        db.update_settings(settings_updates)
+        return {
+            "ok": True,
+            "mode": mode,
+            "synced_count": count,
+            "cached_total": cached_total,
+            "batch_page": current_page if used_rolling_csqaq else 1,
+            "total_pages": total_pages if used_rolling_csqaq else 1,
+            "next_sync_page": next_page if used_rolling_csqaq else 1,
+            "enriched_count": enriched,
+            "message": msg,
+        }
     except Exception as exc:
         err_msg = f"{mode} 同步失败: {exc}"
         db.update_settings(

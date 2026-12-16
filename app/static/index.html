@@ -82,9 +82,9 @@
           <span id="syncStatusText" class="muted small tabular">准备就绪</span>
         </div>
         <div class="header-right">
-          <button id="btnManualSync" class="btn btn-primary" type="button">
+          <button id="btnManualSync" class="btn btn-primary" type="button" title="每次温和拉取一批不同饰品并缓存在本地，轮询后循环刷新旧批次">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
-            <span>刷新行情</span>
+            <span>拉取下一批</span>
           </button>
         </div>
       </header>
@@ -270,6 +270,13 @@
                   <tr><td colspan="12" class="empty-cell">正在加载行情数据...</td></tr>
                 </tbody>
               </table>
+            </div>
+            <div id="marketPagination" class="table-pagination">
+              <span id="pageStatusLabel" class="muted small tabular">第 1 / 1 页 · 共 0 件</span>
+              <div class="inline-actions">
+                <button id="btnPrevPage" class="btn btn-xs" type="button" disabled>上一页</button>
+                <button id="btnNextPage" class="btn btn-xs" type="button" disabled>下一页</button>
+              </div>
             </div>
           </div>
         </section>
@@ -580,6 +587,27 @@
                   <input id="settingPollMinutes" class="input tabular" type="number" min="1" max="1440" value="15" />
                 </label>
 
+                <div class="two-col">
+                  <label class="field">
+                    <span>本地缓存目标规模</span>
+                    <select id="settingCatalogTarget" class="select">
+                      <option value="500">500 件（轻量快速）</option>
+                      <option value="1000">1000 件</option>
+                      <option value="2000">2000 件（推荐）</option>
+                      <option value="3000">3000 件</option>
+                      <option value="5000">5000 件（广覆盖）</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>每次增量拉取数量</span>
+                    <select id="settingSyncBatchSize" class="select">
+                      <option value="200">200 件 / 批（极轻）</option>
+                      <option value="500">500 件 / 批（推荐）</option>
+                    </select>
+                  </label>
+                </div>
+                <div id="rollingCacheHint" class="setting-hint tabular">当前本地已缓存 -- 件，将按批次分时拉取并循环更新。</div>
+
                 <label class="field">
                   <span>Webhook 预警推送地址（可选，支持飞书 / Discord）</span>
                   <input id="settingWebhookUrl" class="input" type="url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
@@ -617,10 +645,10 @@
                   <li>按 Steam 精确分账规则（5% 平台费 + 10% CS2 发行商费，单项最低 ¥0.01）反算实际到手余额，低于 0.75 才具备充足的 7 天冷却安全垫。</li>
                   <li>对于 Steam 挂单价明显高于 30 日均线或买卖价差超过 18% 的标的，系统会折中收敛 7 天目标卖出价或直接标记为高风险排除，避免「账面低折、7 天后实卖亏钱」。</li>
                 </ul>
-                <h3>2. 数据接口频率保护</h3>
+                <h3>2. 分批滚动缓存与频率保护</h3>
                 <ul>
-                  <li><strong>SteamDT</strong>：单次批量可查询 98 件热门饰品的 悠悠有品 / BUFF / C5 / Steam 报价（内置 65 秒频控冷却）。</li>
-                  <li><strong>CSQAQ</strong>：按 1.35 秒间隔限流，点击任何饰品的「走势」或「扩充真实历史样本」时自动补全 30 日真实曲线并缓存到本地 SQLite。</li>
+                  <li><strong>CSQAQ 分批滚动拉取</strong>：按你设定的「每次增量拉取数量（200/500 件）」逐页温和拉取不同 CS2 饰品并长期缓存在本地 <code>data/radar.db</code>；拉满目标规模后自动从第 1 批起循环刷新旧行情，单批间隔内置 1.35 秒防限流保护。</li>
+                  <li><strong>SteamDT 交叉轮巡</strong>：每次同步自动抽取 100 件饰品轮流向 SteamDT 核对 悠悠 / BUFF / C5 报价（内置 65 秒频控保护，冷却期内不影响 CSQAQ 主批次写入）。</li>
                 </ul>
                 <h3>3. 隐私与账号安全</h3>
                 <ul>

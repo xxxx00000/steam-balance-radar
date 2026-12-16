@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -13,6 +14,27 @@ from app.services.scoring import GOAL_TO_STRATEGY, build_smart_picks, score_item
 from app.services.steam_fee import calc_knife_ratio
 
 router = APIRouter(prefix="/api/market", tags=["market"])
+
+
+def _sync_progress_summary(settings: dict[str, str]) -> dict[str, Any]:
+    """Build common rolling cache & sync status fields for market summary payloads."""
+    target = max(100, int(settings.get("catalog_target_items", "2000") or 2000))
+    batch_size = max(100, int(settings.get("sync_batch_size", "500") or 500))
+    total_pages = max(1, math.ceil(target / batch_size))
+    next_page = int(settings.get("csqaq_page_cursor", "1") or 1)
+    if next_page < 1 or next_page > total_pages:
+        next_page = 1
+    last_page = int(settings.get("last_synced_page", "0") or 0)
+    return {
+        "provider_mode": settings.get("provider_mode", "demo"),
+        "last_sync_at": settings.get("last_sync_at", ""),
+        "last_sync_status": settings.get("last_sync_status", "idle"),
+        "last_sync_message": settings.get("last_sync_message", ""),
+        "catalog_target_items": target,
+        "last_synced_page": last_page,
+        "total_sync_pages": total_pages,
+        "next_sync_page": next_page,
+    }
 
 
 @router.get("/smart-picks")
@@ -50,10 +72,7 @@ def get_smart_picks(
     result["summary"] = {
         "total_items": len(scored),
         "unread_alerts": db.count_unread_alerts(),
-        "provider_mode": settings.get("provider_mode", "demo"),
-        "last_sync_at": settings.get("last_sync_at", ""),
-        "last_sync_status": settings.get("last_sync_status", "idle"),
-        "last_sync_message": settings.get("last_sync_message", ""),
+        **_sync_progress_summary(settings),
     }
     return result
 
@@ -71,6 +90,8 @@ def get_recommendations(
     search: str = Query(""),
     sort_by: str = Query("total_score"),
     sort_dir: str = Query("desc"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(100, ge=20, le=500),
 ) -> dict[str, Any]:
     rows = db.fetch_all_items_with_snapshots()
     candles_map = db.fetch_candles_grouped(days=30)
@@ -142,19 +163,27 @@ def get_recommendations(
         if it.get("risk_level") == "low" and (it.get("ratio_sell") or 99) <= 0.78
     ]
     settings = db.get_all_settings()
+    total_filtered = len(filtered)
+    total_pages = max(1, math.ceil(total_filtered / page_size))
+    safe_page = min(page, total_pages)
+    start = (safe_page - 1) * page_size
+    paged_items = filtered[start : start + page_size]
 
     return {
-        "items": filtered,
+        "items": paged_items,
+        "pagination": {
+            "page": safe_page,
+            "page_size": page_size,
+            "total_filtered": total_filtered,
+            "total_pages": total_pages,
+        },
         "summary": {
             "total_items": len(all_scored),
-            "matched_items": len(filtered),
+            "matched_items": total_filtered,
             "lowest_ratio": min(valid_ratios) if valid_ratios else None,
             "low_risk_good_count": len(low_risk_good),
             "unread_alerts": db.count_unread_alerts(),
-            "provider_mode": settings.get("provider_mode", "demo"),
-            "last_sync_at": settings.get("last_sync_at", ""),
-            "last_sync_status": settings.get("last_sync_status", "idle"),
-            "last_sync_message": settings.get("last_sync_message", ""),
+            **_sync_progress_summary(settings),
         },
     }
 

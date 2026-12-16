@@ -21,6 +21,10 @@ const state = {
   strategy: "balanced",
   sortBy: "total_score",
   sortDir: "desc",
+  page: 1,
+  pageSize: 100,
+  totalPages: 1,
+  totalFiltered: 0,
   items: [],
   allItemsForSelect: [],
   holdingsList: [],
@@ -131,8 +135,12 @@ function escapeHtml(str) {
 
 function updateTopbarSummary(s = {}) {
   $("providerBadge").textContent = `数据源: ${s.provider_mode || "demo"}`;
+  const cachedCount = s.total_items ?? s.cached_items_count;
+  const targetCount = s.catalog_target_items ?? 2000;
+  const batchTag = (s.total_sync_pages || 1) > 1 ? ` · 批次 ${s.last_synced_page || 0}/${s.total_sync_pages}` : "";
+  const timeTag = s.last_sync_at ? ` · ${new Date(s.last_sync_at).toLocaleTimeString()}` : "";
   $("syncStatusText").textContent = s.last_sync_at
-    ? `最近同步 ${new Date(s.last_sync_at).toLocaleTimeString()}`
+    ? `已缓存 ${cachedCount ?? "--"}/${targetCount}${batchTag}${timeTag}`
     : "准备就绪";
 
   const unread = s.unread_alerts || 0;
@@ -335,6 +343,8 @@ function buildFilterParams() {
   params.set("platform", $("filterPlatform").value || "best");
   params.set("sort_by", state.sortBy);
   params.set("sort_dir", state.sortDir);
+  params.set("page", String(state.page));
+  params.set("page_size", String(state.pageSize));
   if ($("filterMinPrice").value) params.set("min_price", $("filterMinPrice").value);
   if ($("filterMaxPrice").value) params.set("max_price", $("filterMaxPrice").value);
   if ($("filterMaxRatio").value) params.set("max_ratio", $("filterMaxRatio").value);
@@ -344,12 +354,27 @@ function buildFilterParams() {
   return params.toString();
 }
 
-async function loadRecommendations() {
+function updatePaginationUI(pg = {}) {
+  state.page = pg.page || 1;
+  state.totalPages = pg.total_pages || 1;
+  state.totalFiltered = pg.total_filtered ?? state.items.length;
+  const label = $("pageStatusLabel");
+  if (label) {
+    label.textContent = `第 ${state.page} / ${state.totalPages} 页 · 共 ${state.totalFiltered} 件`;
+  }
+  const prev = $("btnPrevPage");
+  const next = $("btnNextPage");
+  if (prev) prev.disabled = state.page <= 1;
+  if (next) next.disabled = state.page >= state.totalPages;
+}
+
+async function loadRecommendations(resetPage = false) {
+  if (resetPage) state.page = 1;
   try {
     const data = await apiFetch(`/api/market/recommendations?${buildFilterParams()}`);
     state.items = data.items || [];
     if (state.allItemsForSelect.length === 0 && state.items.length > 0) {
-      state.allItemsForSelect = [...state.items];
+      state.allItemsForSelect = state.items.slice(0, 200);
       populateItemSelects(state.allItemsForSelect);
     }
 
@@ -359,6 +384,7 @@ async function loadRecommendations() {
     $("kpiLowRiskGood").textContent = `${s.low_risk_good_count ?? 0} 件`;
     $("kpiUnreadAlerts").textContent = String(s.unread_alerts ?? 0);
     updateTopbarSummary(s);
+    updatePaginationUI(data.pagination || {});
     renderRecommendationsTable();
   } catch (err) {
     $("recommendationsBody").innerHTML = `<tr><td colspan="12" class="empty-cell text-danger">${escapeHtml(err.message)}</td></tr>`;
@@ -425,6 +451,7 @@ function renderRecommendationsTable() {
 
 function populateItemSelects(items) {
   const optionsHtml = items
+    .slice(0, 200)
     .map((it) => `<option value="${escapeHtml(it.market_hash_name)}">${escapeHtml(it.name_cn)} (${escapeHtml(it.market_hash_name)})</option>`)
     .join("");
   $("alertItemSelect").innerHTML = optionsHtml;
@@ -918,6 +945,17 @@ async function runHistoricalBacktestUI() {
 }
 
 /* ==================== Settings ==================== */
+function renderRollingCacheHint(st) {
+  const hint = $("rollingCacheHint");
+  if (!hint) return;
+  const cached = st.cached_items_count ?? 0;
+  const target = st.catalog_target_items ?? 2000;
+  const mins = st.poll_interval_minutes ?? 15;
+  const nextPage = st.csqaq_page_cursor ?? 1;
+  const totalPages = st.total_sync_pages ?? 4;
+  hint.textContent = `当前本地已缓存 ${cached} 件 / 目标 ${target} 件；每隔 ${mins} 分钟后台自动拉取下一批不同饰品（下次：第 ${nextPage}/${totalPages} 批），一轮拉满后自动循环更新旧批次。`;
+}
+
 async function loadSettings() {
   try {
     syncThemeIcons();
@@ -927,9 +965,12 @@ async function loadSettings() {
     $("settingCsqaqToken").value = st.csqaq_token_masked || "";
     $("settingSteamdtKey").value = st.steamdt_api_key_masked || "";
     $("settingPollMinutes").value = st.poll_interval_minutes || 15;
+    $("settingCatalogTarget").value = String(st.catalog_target_items || 2000);
+    $("settingSyncBatchSize").value = String(st.sync_batch_size || 500);
     $("settingWebhookUrl").value = st.webhook_url || "";
     $("settingAutoStart").checked = Boolean(st.auto_start);
     $("settingMinimizeToTray").checked = st.minimize_to_tray !== false;
+    renderRollingCacheHint(st);
   } catch (err) {
     showToast(err.message);
   }
@@ -942,11 +983,14 @@ async function saveSettings(syncAfter = false) {
       csqaq_token: $("settingCsqaqToken").value,
       steamdt_api_key: $("settingSteamdtKey").value,
       poll_interval_minutes: Number($("settingPollMinutes").value || 15),
+      catalog_target_items: Number($("settingCatalogTarget").value || 2000),
+      sync_batch_size: Number($("settingSyncBatchSize").value || 500),
       webhook_url: $("settingWebhookUrl").value,
       auto_start: $("settingAutoStart").checked,
       minimize_to_tray: $("settingMinimizeToTray").checked,
     };
-    await apiFetch("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+    const res = await apiFetch("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+    if (res.settings) renderRollingCacheHint(res.settings);
     showToast("设置已保存");
     if (syncAfter) {
       await triggerManualSync();
@@ -995,7 +1039,7 @@ async function triggerManualSync() {
     showToast(err.message);
   } finally {
     btn.disabled = false;
-    if (span) span.textContent = "刷新行情";
+    if (span) span.textContent = "拉取下一批";
   }
 }
 
@@ -1132,7 +1176,7 @@ function wireEvents() {
     pill.addEventListener("click", () => {
       state.strategy = pill.dataset.strategy;
       document.querySelectorAll("#strategyPills .seg-btn").forEach((p) => p.classList.toggle("active", p === pill));
-      loadRecommendations();
+      loadRecommendations(true);
     });
   });
 
@@ -1146,14 +1190,14 @@ function wireEvents() {
         state.sortDir = field === "ratio_sell" || field === "ratio_buy" || field === "cv_14d" ? "asc" : "desc";
       }
       document.querySelectorAll("th.sortable").forEach((el) => el.classList.toggle("active-sort", el === th));
-      loadRecommendations();
+      loadRecommendations(true);
     });
   });
 
-  $("btnApplyFilters").addEventListener("click", loadRecommendations);
-  $("filterPlatform").addEventListener("change", loadRecommendations);
-  $("filterHideHighRisk").addEventListener("change", loadRecommendations);
-  $("filterSearch").addEventListener("keydown", (e) => { if (e.key === "Enter") loadRecommendations(); });
+  $("btnApplyFilters").addEventListener("click", () => loadRecommendations(true));
+  $("filterPlatform").addEventListener("change", () => loadRecommendations(true));
+  $("filterHideHighRisk").addEventListener("change", () => loadRecommendations(true));
+  $("filterSearch").addEventListener("keydown", (e) => { if (e.key === "Enter") loadRecommendations(true); });
   $("btnResetFilters").addEventListener("click", () => {
     $("filterPlatform").value = "best";
     $("filterMinPrice").value = "";
@@ -1162,7 +1206,20 @@ function wireEvents() {
     $("filterMinVolume").value = "";
     $("filterSearch").value = "";
     $("filterHideHighRisk").checked = false;
-    loadRecommendations();
+    loadRecommendations(true);
+  });
+
+  $("btnPrevPage").addEventListener("click", () => {
+    if (state.page > 1) {
+      state.page -= 1;
+      loadRecommendations(false);
+    }
+  });
+  $("btnNextPage").addEventListener("click", () => {
+    if (state.page < state.totalPages) {
+      state.page += 1;
+      loadRecommendations(false);
+    }
   });
 
   $("recommendationsBody").addEventListener("click", async (e) => {
