@@ -288,7 +288,11 @@ async def _fetch_csqaq_rolling_batch(csqaq_token: str, page_index: int, batch_si
     return quotes
 
 
-async def sync_market_data(jitter: bool = False, enrich_limit: int = 6) -> dict[str, Any]:
+async def sync_market_data(
+    jitter: bool = False,
+    enrich_limit: int = 6,
+    allow_extend_pages: bool = False,
+) -> dict[str, Any]:
     """Sync market quotes using rolling multi-batch local caching and periodic refresh."""
     settings = db.get_all_settings()
     mode = settings.get("provider_mode", "demo")
@@ -298,9 +302,19 @@ async def sync_market_data(jitter: bool = False, enrich_limit: int = 6) -> dict[
 
     catalog_target = _parse_int_setting(settings, "catalog_target_items", 2000, 100, 5000)
     batch_size = _parse_int_setting(settings, "sync_batch_size", 500, 100, 500)
-    total_pages = max(1, math.ceil(catalog_target / batch_size))
+    base_pages = max(1, math.ceil(catalog_target / batch_size))
+    max_pages_cap = base_pages + 3
+    stored_pages = _parse_int_setting(settings, "total_sync_pages", base_pages, base_pages, max_pages_cap)
     raw_cursor = _parse_int_setting(settings, "csqaq_page_cursor", 1, 1, 1000)
-    current_page = raw_cursor if 1 <= raw_cursor <= total_pages else 1
+    pre_cached_total = db.count_items()
+
+    if allow_extend_pages:
+        current_page = raw_cursor if 1 <= raw_cursor <= max_pages_cap else 1
+        total_pages = max(stored_pages, current_page) if pre_cached_total >= catalog_target else max(base_pages, current_page)
+    else:
+        total_pages = stored_pages if pre_cached_total >= catalog_target else base_pages
+        current_page = raw_cursor if 1 <= raw_cursor <= total_pages else 1
+
     next_page = current_page
     steamdt_cursor = _parse_int_setting(settings, "steamdt_batch_cursor", 0, 0, 1000000)
     next_steamdt_cursor = steamdt_cursor
@@ -391,6 +405,15 @@ async def sync_market_data(jitter: bool = False, enrich_limit: int = 6) -> dict[
         if mode != "demo" and count > 0:
             db.clear_demo_market_data()
         cached_total = db.count_items()
+
+        if used_rolling_csqaq:
+            if allow_extend_pages and cached_total < catalog_target and current_page < max_pages_cap and count > 0:
+                next_page = current_page + 1
+                total_pages = max(total_pages, next_page)
+            else:
+                if cached_total >= catalog_target:
+                    total_pages = max(total_pages, current_page)
+                next_page = 1 if current_page >= total_pages else current_page + 1
 
         settings_updates: dict[str, str] = {
             "last_sync_at": now,

@@ -51,7 +51,9 @@ def _public_settings_view() -> dict[str, Any]:
     raw = db.get_all_settings()
     target = max(100, min(5000, int(raw.get("catalog_target_items", "2000") or 2000)))
     batch_size = max(100, min(500, int(raw.get("sync_batch_size", "500") or 500)))
-    total_pages = max(1, math.ceil(target / batch_size))
+    base_pages = max(1, math.ceil(target / batch_size))
+    stored_pages = int(raw.get("total_sync_pages", str(base_pages)) or base_pages)
+    total_pages = max(base_pages, min(base_pages + 3, stored_pages))
     cursor = int(raw.get("csqaq_page_cursor", "1") or 1)
     if cursor < 1 or cursor > total_pages:
         cursor = 1
@@ -76,6 +78,7 @@ def _public_settings_view() -> dict[str, Any]:
         "last_synced_page": last_page,
         "total_sync_pages": total_pages,
         "cached_items_count": db.count_items(),
+        **scheduler.get_sync_runtime_status(),
     }
 
 
@@ -85,7 +88,7 @@ def get_settings() -> dict[str, Any]:
 
 
 @router.put("")
-def put_settings(payload: SettingsUpdate) -> dict[str, Any]:
+async def put_settings(payload: SettingsUpdate) -> dict[str, Any]:
     updates: dict[str, str] = {}
     if payload.provider_mode is not None:
         updates["provider_mode"] = payload.provider_mode
@@ -124,6 +127,15 @@ def put_settings(payload: SettingsUpdate) -> dict[str, Any]:
 
     if updates:
         db.update_settings(updates)
+    should_check_autofill = bool(
+        payload.reset_sync_cursor
+        or any(
+            k in updates
+            for k in ("catalog_target_items", "sync_batch_size", "provider_mode", "csqaq_token", "steamdt_api_key")
+        )
+    )
+    if should_check_autofill:
+        scheduler.trigger_autofill_if_needed()
     return {"ok": True, "settings": _public_settings_view()}
 
 

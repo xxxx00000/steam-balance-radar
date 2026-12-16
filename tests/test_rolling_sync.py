@@ -12,6 +12,7 @@ from app.providers.base import MarketItemQuote
 from app.providers.csqaq import CSQAQProvider
 from app.providers.manager import sync_market_data
 from app.providers.steamdt import SteamDTProvider, SteamDTRateLimitError
+from app.services import scheduler
 
 
 def test_db_csqaq_id_cache_and_rotation_slice(tmp_path):
@@ -230,6 +231,14 @@ def test_recommendations_pagination_and_settings_api(tmp_path, monkeypatch):
         assert st["sync_batch_size"] == 500
         assert st["total_sync_pages"] == 4
         assert st["cached_items_count"] >= 40
+        assert "is_autofilling" in st
+        assert "is_syncing" in st
+
+        smart = tc.get("/api/market/smart-picks")
+        assert smart.status_code == 200
+        sm_summary = smart.json()["summary"]
+        assert "is_autofilling" in sm_summary
+        assert "is_syncing" in sm_summary
 
         page1 = tc.get("/api/market/recommendations?page=1&page_size=20")
         assert page1.status_code == 200
@@ -246,3 +255,79 @@ def test_recommendations_pagination_and_settings_api(tmp_path, monkeypatch):
         p1_names = {i["market_hash_name"] for i in p1["items"]}
         p2_names = {i["market_hash_name"] for i in p2["items"]}
         assert p1_names.isdisjoint(p2_names)
+
+
+def test_autofill_eligibility_and_auto_stop(tmp_path, monkeypatch):
+    db_file = tmp_path / "autofill_loop.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_file))
+    db.init_db()
+
+    # Demo mode must never trigger autofill
+    db.update_settings({"provider_mode": "demo", "catalog_target_items": "100"})
+    assert scheduler.needs_autofill() is False
+
+    # Hybrid without tokens must not trigger autofill
+    db.update_settings({"provider_mode": "hybrid", "csqaq_token": "", "steamdt_api_key": ""})
+    assert scheduler.needs_autofill() is False
+
+    # Hybrid with CSQAQ token and DB < 100 must trigger autofill
+    db.update_settings(
+        {
+            "provider_mode": "hybrid",
+            "csqaq_token": "mock_csqaq",
+            "steamdt_api_key": "",
+            "catalog_target_items": "100",
+            "sync_batch_size": "100",
+            "csqaq_page_cursor": "1",
+        }
+    )
+    assert scheduler.needs_autofill() is True
+
+    # Build 3 pages (40 + 40 + 30 = 110 items) to verify allow_extend_pages reaches target 100 and auto-stops
+    def make_page(start_id: int, count: int):
+        rank_list = []
+        id_list = []
+        for offset in range(count):
+            gid = start_id + offset
+            mhn = f"AK-47 | Autofill {gid:03d}"
+            rank_list.append(
+                {
+                    "id": gid,
+                    "name": f"AK | 测试 {gid:03d}",
+                    "steam_sell_price": 100.0,
+                    "steam_sell_num": 30,
+                    "steam_buy_num": 50,
+                    "yyyp_sell_price": 62.0,
+                    "yyyp_sell_num": 10,
+                }
+            )
+            id_list.append({"csqaq_good_id": gid, "market_hash_name": mhn, "name_cn": mhn})
+        return rank_list, id_list
+
+    p1_r, p1_i = make_page(1, 40)
+    p2_r, p2_i = make_page(41, 40)
+    p3_r, p3_i = make_page(81, 30)
+    ranks = {1: p1_r, 2: p2_r, 3: p3_r}
+    ids = {1: p1_i, 2: p2_i, 3: p3_i}
+
+    async def fake_rank_page(self, page_index: int, page_size: int = 500):
+        return ranks.get(page_index, [])
+
+    async def fake_id_page(self, page_index: int, page_size: int = 500):
+        return ids.get(page_index, [])
+
+    async def fake_good_detail(self, good_id: int):
+        return None
+
+    monkeypatch.setattr(CSQAQProvider, "fetch_rank_page_raw", fake_rank_page)
+    monkeypatch.setattr(CSQAQProvider, "fetch_good_id_page", fake_id_page)
+    monkeypatch.setattr(CSQAQProvider, "fetch_good_detail", fake_good_detail)
+    monkeypatch.setattr(scheduler, "AUTOFILL_INTERVAL_SEC", 0.01)
+
+    asyncio.run(scheduler._autofill_loop())
+
+    assert db.count_items() == 110
+    assert scheduler.needs_autofill() is False
+    assert scheduler.get_sync_runtime_status()["is_autofilling"] is False
+    assert db.get_setting("total_sync_pages") == "3"
+    assert db.get_setting("csqaq_page_cursor") == "1"

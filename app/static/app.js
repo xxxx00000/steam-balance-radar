@@ -31,6 +31,7 @@ const state = {
   currentDetailHash: null,
   currentDetailCandles: null,
   trendChartInstance: null,
+  autofillPollTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -133,15 +134,46 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+function syncAutofillPolling(isAutofilling) {
+  if (isAutofilling && !state.autofillPollTimer) {
+    state.autofillPollTimer = setInterval(async () => {
+      const activeId = document.querySelector(".tab-panel.active")?.id;
+      if (activeId === "tab-smart") {
+        await loadSmartPicks();
+      } else if (activeId === "tab-recommendations") {
+        await loadRecommendations(false);
+      } else {
+        try {
+          const data = await apiFetch("/api/settings");
+          const st = data.settings || {};
+          updateTopbarSummary(st);
+          renderRollingCacheHint(st);
+        } catch (_err) {
+          /* ignore transient poll errors */
+        }
+      }
+    }, 8000);
+  } else if (!isAutofilling && state.autofillPollTimer) {
+    clearInterval(state.autofillPollTimer);
+    state.autofillPollTimer = null;
+  }
+}
+
 function updateTopbarSummary(s = {}) {
   $("providerBadge").textContent = `数据源: ${s.provider_mode || "demo"}`;
+  syncAutofillPolling(Boolean(s.is_autofilling));
+
   const cachedCount = s.total_items ?? s.cached_items_count;
   const targetCount = s.catalog_target_items ?? 2000;
   const batchTag = (s.total_sync_pages || 1) > 1 ? ` · 批次 ${s.last_synced_page || 0}/${s.total_sync_pages}` : "";
   const timeTag = s.last_sync_at ? ` · ${new Date(s.last_sync_at).toLocaleTimeString()}` : "";
-  $("syncStatusText").textContent = s.last_sync_at
-    ? `已缓存 ${cachedCount ?? "--"}/${targetCount}${batchTag}${timeTag}`
-    : "准备就绪";
+  if (s.is_autofilling) {
+    $("syncStatusText").textContent = `后台自动补齐中 ${cachedCount ?? "--"}/${targetCount}${batchTag}`;
+  } else {
+    $("syncStatusText").textContent = s.last_sync_at
+      ? `已缓存 ${cachedCount ?? "--"}/${targetCount}${batchTag}${timeTag}`
+      : "准备就绪";
+  }
 
   const unread = s.unread_alerts || 0;
   const unreadBadge = $("unreadBadge");
@@ -946,6 +978,7 @@ async function runHistoricalBacktestUI() {
 
 /* ==================== Settings ==================== */
 function renderRollingCacheHint(st) {
+  syncAutofillPolling(Boolean(st.is_autofilling));
   const hint = $("rollingCacheHint");
   if (!hint) return;
   const cached = st.cached_items_count ?? 0;
@@ -953,7 +986,13 @@ function renderRollingCacheHint(st) {
   const mins = st.poll_interval_minutes ?? 15;
   const nextPage = st.csqaq_page_cursor ?? 1;
   const totalPages = st.total_sync_pages ?? 4;
-  hint.textContent = `当前本地已缓存 ${cached} 件 / 目标 ${target} 件；每隔 ${mins} 分钟后台自动拉取下一批不同饰品（下次：第 ${nextPage}/${totalPages} 批），一轮拉满后自动循环更新旧批次。`;
+  if (st.is_autofilling) {
+    hint.textContent = `后台正在自动补齐中（当前 ${cached}/${target} 件），达到上限后将自动转为每 ${mins} 分钟循环更新，无需手动操作。`;
+  } else if (cached >= target) {
+    hint.textContent = `已自动缓存至上限（${cached}/${target} 件）；后台每隔 ${mins} 分钟自动滚动更新一批旧行情（下次：第 ${nextPage}/${totalPages} 批）。`;
+  } else {
+    hint.textContent = `当前本地已缓存 ${cached}/${target} 件；启动软件或调大上限后会自动温和补齐至上限，随后每 ${mins} 分钟循环更新。`;
+  }
 }
 
 async function loadSettings() {
@@ -1039,7 +1078,7 @@ async function triggerManualSync() {
     showToast(err.message);
   } finally {
     btn.disabled = false;
-    if (span) span.textContent = "拉取下一批";
+    if (span) span.textContent = "立即刷新";
   }
 }
 

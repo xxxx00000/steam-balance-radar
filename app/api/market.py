@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Query
 from app import db
 from app.providers.manager import enrich_single_item_from_csqaq
 from app.providers.steam_market import fetch_price_overview
+from app.services import scheduler
 from app.services.scoring import GOAL_TO_STRATEGY, build_smart_picks, score_item
 from app.services.steam_fee import calc_knife_ratio
 
@@ -20,7 +21,9 @@ def _sync_progress_summary(settings: dict[str, str]) -> dict[str, Any]:
     """Build common rolling cache & sync status fields for market summary payloads."""
     target = max(100, int(settings.get("catalog_target_items", "2000") or 2000))
     batch_size = max(100, int(settings.get("sync_batch_size", "500") or 500))
-    total_pages = max(1, math.ceil(target / batch_size))
+    base_pages = max(1, math.ceil(target / batch_size))
+    stored_pages = int(settings.get("total_sync_pages", str(base_pages)) or base_pages)
+    total_pages = max(base_pages, min(base_pages + 3, stored_pages))
     next_page = int(settings.get("csqaq_page_cursor", "1") or 1)
     if next_page < 1 or next_page > total_pages:
         next_page = 1
@@ -34,6 +37,7 @@ def _sync_progress_summary(settings: dict[str, str]) -> dict[str, Any]:
         "last_synced_page": last_page,
         "total_sync_pages": total_pages,
         "next_sync_page": next_page,
+        **scheduler.get_sync_runtime_status(),
     }
 
 
