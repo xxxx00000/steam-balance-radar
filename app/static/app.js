@@ -4,6 +4,13 @@ const THEME_KEY = "app-theme";
 const STYLE_KEY = "app-style";
 const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
 
+const PLATFORM_NAMES = {
+  uuyp: "悠悠有品",
+  buff: "BUFF",
+  c5: "C5",
+  eco: "ECO",
+};
+
 const state = {
   smartBudget: 500,
   smartGoal: "safe",
@@ -16,6 +23,7 @@ const state = {
   sortDir: "desc",
   items: [],
   allItemsForSelect: [],
+  holdingsList: [],
   currentDetailHash: null,
   currentDetailCandles: null,
   trendChartInstance: null,
@@ -694,6 +702,7 @@ async function loadHoldings() {
 
     const body = $("holdingsBody");
     const list = data.holdings || [];
+    state.holdingsList = list;
     if (!list.length) {
       body.innerHTML = `<tr><td colspan="7" class="empty-cell">暂无持仓记录，可在「智能推荐」卡片点击「我已买」快速录入</td></tr>`;
       return;
@@ -702,6 +711,7 @@ async function loadHoldings() {
     body.innerHTML = list
       .map((h) => {
         const isSold = h.status === "sold";
+        const platLabel = PLATFORM_NAMES[h.buy_platform] || h.buy_platform;
         const lockLabel = isSold
           ? `<span class="badge badge-good">已卖出结算</span>`
           : h.is_unlocked
@@ -718,7 +728,7 @@ async function loadHoldings() {
               <div class="item-title">${escapeHtml(h.name_cn)}</div>
               <div class="item-sub tabular">${escapeHtml(h.market_hash_name)}</div>
             </td>
-            <td><span class="badge badge-info">${escapeHtml(h.buy_platform)}</span> × <span class="tabular">${h.quantity}</span></td>
+            <td><span class="badge badge-info">${escapeHtml(platLabel)}</span> × <span class="tabular">${h.quantity}</span></td>
             <td class="tabular">
               <div>${fmtPrice(h.total_cost)}</div>
               <div class="item-sub">单件 ${fmtPrice(h.buy_price)}</div>
@@ -741,7 +751,7 @@ async function loadHoldings() {
                 ${
                   isSold
                     ? ""
-                    : `<button class="btn btn-xs btn-primary" data-sell-id="${h.id}" data-sell-name="${escapeHtml(h.name_cn)}" data-sell-price="${h.current_steam_sell || ""}" type="button">卖出结算</button>`
+                    : `<button class="btn btn-xs btn-primary" data-sell-id="${h.id}" data-sell-name="${escapeHtml(h.name_cn)}" data-sell-price="${h.current_steam_sell || ""}" type="button">卖出结算</button><button class="btn btn-xs" data-edit-holding="${h.id}" type="button">修改</button>`
                 }
                 <button class="btn btn-xs btn-danger" data-del-holding="${h.id}" type="button">删除</button>
               </div>
@@ -989,13 +999,46 @@ async function triggerManualSync() {
   }
 }
 
-function prefillHoldingFromItem(item) {
-  document.querySelector('.nav-item[data-tab="holdings"]').click();
-  $("holdingItemSelect").value = item.market_hash_name;
-  $("holdingPlatform").value = item.best_platform || "uuyp";
-  $("holdingBuyPrice").value = item.best_buy_price || "";
-  $("holdingQty").value = item.recommended_qty || 1;
-  showToast(`已填入 ${item.name_cn}，核对数量与单价后点「记入持仓账本」`);
+function ensureItemOption(selectEl, hashName, nameCn) {
+  if (!selectEl || !hashName) return;
+  const exists = Array.from(selectEl.options).some((opt) => opt.value === hashName);
+  if (!exists) {
+    const opt = document.createElement("option");
+    opt.value = hashName;
+    opt.textContent = `${nameCn || hashName} (${hashName})`;
+    selectEl.appendChild(opt);
+  }
+  selectEl.value = hashName;
+}
+
+async function recordHoldingFromItem(item) {
+  const buyPlat = item.best_platform || "uuyp";
+  const buyPrice = Number(item.best_buy_price || item.steam_sell_price || 1);
+  ensureItemOption($("holdingItemSelect"), item.market_hash_name, item.name_cn);
+  $("holdingPlatform").value = buyPlat;
+  $("holdingBuyPrice").value = buyPrice;
+  $("holdingQty").value = 1;
+
+  try {
+    await apiFetch("/api/holdings", {
+      method: "POST",
+      body: JSON.stringify({
+        market_hash_name: item.market_hash_name,
+        name_cn: item.name_cn || item.market_hash_name,
+        buy_platform: buyPlat,
+        buy_price: buyPrice,
+        quantity: 1,
+        trade_lock_days: 7,
+        note: "一键记入 7 天冷却追踪",
+      }),
+    });
+    document.querySelector('.nav-item[data-tab="holdings"]').click();
+    await loadHoldings();
+    showToast(`已将 ${item.name_cn} 记入冷却账本并开启 7 天倒计时（可点「修改」调整单价/数量）`);
+  } catch (err) {
+    document.querySelector('.nav-item[data-tab="holdings"]').click();
+    showToast(`记录失败: ${err.message}`);
+  }
 }
 
 function wireEvents() {
@@ -1055,7 +1098,11 @@ function wireEvents() {
     if (holdBtn) {
       const name = decodeURIComponent(holdBtn.dataset.smartHold);
       const item = state.smartPicks.find((x) => x.market_hash_name === name);
-      if (item) prefillHoldingFromItem(item);
+      if (item) {
+        holdBtn.disabled = true;
+        await recordHoldingFromItem(item);
+        holdBtn.disabled = false;
+      }
     } else if (testBtn) {
       const name = decodeURIComponent(testBtn.dataset.smartTest);
       const item = state.smartPicks.find((x) => x.market_hash_name === name);
@@ -1118,7 +1165,7 @@ function wireEvents() {
     loadRecommendations();
   });
 
-  $("recommendationsBody").addEventListener("click", (e) => {
+  $("recommendationsBody").addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-action]");
     if (!btn) return;
     const hashName = decodeURIComponent(btn.dataset.name);
@@ -1128,10 +1175,12 @@ function wireEvents() {
     if (action === "detail") {
       openItemDetail(hashName);
     } else if (action === "quick-hold" && item) {
-      prefillHoldingFromItem(item);
+      btn.disabled = true;
+      await recordHoldingFromItem(item);
+      btn.disabled = false;
     } else if (action === "quick-alert" && item) {
       document.querySelector('.nav-item[data-tab="alerts"]').click();
-      $("alertItemSelect").value = item.market_hash_name;
+      ensureItemOption($("alertItemSelect"), item.market_hash_name, item.name_cn);
       $("alertRuleType").value = "ratio_below";
       $("alertThreshold").value = item.ratio_sell ? Math.max(0.5, Number((item.ratio_sell - 0.02).toFixed(2))) : 0.72;
       showToast(`已选中 ${item.name_cn}，请设置阈值后添加规则`);
@@ -1220,6 +1269,7 @@ function wireEvents() {
 
   $("holdingsBody").addEventListener("click", async (e) => {
     const sellBtn = e.target.closest("button[data-sell-id]");
+    const editBtn = e.target.closest("button[data-edit-holding]");
     const delBtn = e.target.closest("button[data-del-holding]");
     if (sellBtn) {
       $("sellHoldingId").value = sellBtn.dataset.sellId;
@@ -1227,9 +1277,43 @@ function wireEvents() {
       $("sellSteamPrice").value = sellBtn.dataset.sellPrice || "";
       $("sellNetOverride").value = "";
       openModal("sellModal");
+    } else if (editBtn) {
+      const hId = Number(editBtn.dataset.editHolding);
+      const h = state.holdingsList.find((x) => x.id === hId);
+      if (!h) return;
+      $("editHoldingId").value = String(h.id);
+      $("editHoldingLabel").textContent = `饰品: ${h.name_cn}`;
+      $("editHoldingPlatform").value = h.buy_platform || "uuyp";
+      $("editHoldingPrice").value = h.buy_price;
+      $("editHoldingQty").value = h.quantity || 1;
+      $("editHoldingLockDays").value = h.trade_lock_days ?? 7;
+      $("editHoldingNote").value = h.note || "";
+      openModal("editHoldingModal");
     } else if (delBtn) {
       await apiFetch(`/api/holdings/${delBtn.dataset.delHolding}`, { method: "DELETE" });
       await loadHoldings();
+    }
+  });
+
+  $("editHoldingForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const id = $("editHoldingId").value;
+    try {
+      await apiFetch(`/api/holdings/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          buy_platform: $("editHoldingPlatform").value,
+          buy_price: Number($("editHoldingPrice").value),
+          quantity: Number($("editHoldingQty").value || 1),
+          trade_lock_days: Number($("editHoldingLockDays").value ?? 7),
+          note: $("editHoldingNote").value,
+        }),
+      });
+      closeModal("editHoldingModal");
+      showToast("持仓信息已更新");
+      await loadHoldings();
+    } catch (err) {
+      showToast(err.message);
     }
   });
 

@@ -695,6 +695,51 @@
     </div>
   </div>
 
+  <!-- 修改持仓弹窗 -->
+  <div id="editHoldingModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="editHoldingModal"></div>
+    <div class="modal-dialog modal-sm">
+      <div class="modal-header">
+        <h2 class="section-title">修改持仓与冷却参数</h2>
+        <button class="btn" data-close-modal="editHoldingModal" type="button">关闭</button>
+      </div>
+      <form id="editHoldingForm" class="modal-body form-stack">
+        <input id="editHoldingId" type="hidden" />
+        <p id="editHoldingLabel" class="muted small"></p>
+        <div class="two-col">
+          <label class="field">
+            <span>买入平台</span>
+            <select id="editHoldingPlatform" class="select">
+              <option value="uuyp">悠悠有品</option>
+              <option value="buff">BUFF</option>
+              <option value="c5">C5</option>
+              <option value="eco">ECO</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>单件实际买入价 (¥)</span>
+            <input id="editHoldingPrice" class="input tabular" type="number" step="0.01" min="0.01" required />
+          </label>
+        </div>
+        <div class="two-col">
+          <label class="field">
+            <span>数量</span>
+            <input id="editHoldingQty" class="input tabular" type="number" min="1" step="1" required />
+          </label>
+          <label class="field">
+            <span>冷却天数</span>
+            <input id="editHoldingLockDays" class="input tabular" type="number" min="0" max="30" step="1" required />
+          </label>
+        </div>
+        <label class="field">
+          <span>备注</span>
+          <input id="editHoldingNote" class="input" type="text" placeholder="记录订单号或交易备注" />
+        </label>
+        <button class="btn btn-primary" type="submit">保存修改</button>
+      </form>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 </body>
 </html>
