@@ -1,0 +1,1330 @@
+/* Frontend state, theme switching, and API interactions for Steam Balance Radar */
+
+const THEME_KEY = "app-theme";
+const STYLE_KEY = "app-style";
+const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+const state = {
+  smartBudget: 500,
+  smartGoal: "safe",
+  smartPlatform: "best",
+  smartMaxRatio: 0.75,
+  smartIncludeCheapCases: false,
+  smartPicks: [],
+  strategy: "balanced",
+  sortBy: "total_score",
+  sortDir: "desc",
+  items: [],
+  allItemsForSelect: [],
+  currentDetailHash: null,
+  currentDetailCandles: null,
+  trendChartInstance: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+/* ==================== Theme & Style Engine ==================== */
+function syncThemeIcons() {
+  const isDark = document.documentElement.dataset.theme === "dark";
+  const sun = $("iconSun");
+  const moon = $("iconMoon");
+  const lbl = $("themeToggleLabel");
+  if (sun && moon) {
+    sun.classList.toggle("hidden", !isDark);
+    moon.classList.toggle("hidden", isDark);
+  }
+  if (lbl) {
+    lbl.textContent = isDark ? "切换浅色" : "切换深色";
+  }
+  const themeSel = $("settingThemePref");
+  if (themeSel) {
+    themeSel.value = localStorage.getItem(THEME_KEY) || "system";
+  }
+  const styleSel = $("settingUiStyle");
+  if (styleSel) {
+    styleSel.value = localStorage.getItem(STYLE_KEY) || "studio";
+  }
+}
+
+function applyTheme(pref) {
+  const resolved = pref === "system" ? (mediaQuery.matches ? "dark" : "light") : pref;
+  document.documentElement.dataset.theme = resolved;
+  document.documentElement.dataset.themePref = pref;
+  localStorage.setItem(THEME_KEY, pref);
+  syncThemeIcons();
+  if (state.currentDetailCandles && !$("detailModal").classList.contains("hidden")) {
+    renderTrendChart(state.currentDetailCandles);
+  }
+}
+
+function applyStyle(styleName) {
+  const clean = styleName === "glass" ? "glass" : "studio";
+  document.documentElement.dataset.style = clean;
+  localStorage.setItem(STYLE_KEY, clean);
+  syncThemeIcons();
+}
+
+function toggleLightDark() {
+  const current = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  applyTheme(current === "dark" ? "light" : "dark");
+}
+
+mediaQuery.addEventListener("change", () => {
+  if ((localStorage.getItem(THEME_KEY) || "system") === "system") {
+    applyTheme("system");
+  }
+});
+
+/* ==================== Helpers ==================== */
+function showToast(msg) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => el.classList.add("hidden"), 3200);
+}
+
+async function apiFetch(url, options = {}) {
+  const resp = await fetch(url, {
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    ...options,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.detail || data.message || `请求失败 (${resp.status})`);
+  }
+  return data;
+}
+
+function fmtPrice(v) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return "--";
+  return `¥${Number(v).toFixed(2)}`;
+}
+
+function fmtRatio(v) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return "--";
+  return `${Number(v).toFixed(4)} (${(Number(v) * 10).toFixed(2)}折)`;
+}
+
+function ratioClass(v) {
+  if (v === null || v === undefined) return "";
+  if (v <= 0.75) return "text-success";
+  if (v <= 0.82) return "text-warning";
+  return "text-danger";
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function updateTopbarSummary(s = {}) {
+  $("providerBadge").textContent = `数据源: ${s.provider_mode || "demo"}`;
+  $("syncStatusText").textContent = s.last_sync_at
+    ? `最近同步 ${new Date(s.last_sync_at).toLocaleTimeString()}`
+    : "准备就绪";
+
+  const unread = s.unread_alerts || 0;
+  const unreadBadge = $("unreadBadge");
+  if (unread > 0) {
+    unreadBadge.textContent = String(unread);
+    unreadBadge.classList.remove("hidden");
+  } else {
+    unreadBadge.classList.add("hidden");
+  }
+}
+
+function initTabs() {
+  document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.tab;
+      const title = btn.dataset.title || btn.textContent.trim();
+      $("activeViewTitle").textContent = title;
+      document.querySelectorAll(".nav-item[data-tab]").forEach((b) => b.classList.toggle("active", b === btn));
+      document.querySelectorAll(".tab-panel").forEach((p) => {
+        p.classList.toggle("active", p.id === `tab-${target}`);
+      });
+      if (target === "smart") loadSmartPicks();
+      if (target === "recommendations") loadRecommendations();
+      if (target === "alerts") loadAlerts();
+      if (target === "holdings") loadHoldings();
+      if (target === "backtest") loadTestCases();
+      if (target === "settings") loadSettings();
+    });
+  });
+}
+
+/* ==================== Smart Picks ==================== */
+async function loadSmartPicks() {
+  try {
+    const q = new URLSearchParams({
+      budget: String(state.smartBudget || 500),
+      goal: state.smartGoal,
+      platform: state.smartPlatform,
+      max_ratio: String(state.smartMaxRatio || 0.75),
+      include_cheap_cases: state.smartIncludeCheapCases ? "true" : "false",
+    });
+    const data = await apiFetch(`/api/market/smart-picks?${q.toString()}`);
+    state.smartPicks = [...(data.picks || []), ...(data.near_miss_picks || [])];
+    updateTopbarSummary(data.summary || {});
+    renderBudgetPlan(data.budget_plan);
+    renderSmartPicksGrid(data.picks || [], data.near_miss_picks || [], data.max_ratio || 0.75);
+  } catch (err) {
+    $("smartPicksGrid").innerHTML = `<div class="empty-state text-danger">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderBudgetPlan(plan) {
+  const card = $("budgetPlanCard");
+  if (!plan || !plan.allocations || plan.allocations.length === 0) {
+    card.classList.add("hidden");
+    return;
+  }
+  card.classList.remove("hidden");
+  $("budgetPlanTotals").innerHTML = `
+    <span>实付合计 <strong class="tabular">${fmtPrice(plan.total_cost)}</strong></span>
+    <span>预计到账 <strong class="tabular text-success">${fmtPrice(plan.est_steam_net)}</strong></span>
+    <span>综合 <strong class="tabular text-success">${plan.effective_zhe ?? "--"} 折</strong> (省 ${fmtPrice(plan.est_savings)})</span>
+  `;
+
+  $("budgetPlanItems").innerHTML = plan.allocations
+    .map(
+      (a) => `
+      <div class="plan-item-chip">
+        <div>
+          <div class="item-title">${escapeHtml(a.name_cn)}</div>
+          <div class="small muted">${escapeHtml(a.platform_label)} · <strong class="tabular">${a.qty}</strong> 件 × ${fmtPrice(a.unit_price)}</div>
+        </div>
+        <div style="text-align:right">
+          <div class="tabular text-success" style="margin-bottom:4px;"><strong>${(a.ratio_sell * 10).toFixed(2)}折</strong></div>
+          <a class="btn btn-xs btn-primary" href="${escapeHtml(a.link || "#")}" target="_blank" rel="noopener noreferrer">购买</a>
+        </div>
+      </div>
+    `
+    )
+    .join("");
+}
+
+function renderSmartPickCard(it, isNearMiss = false) {
+  const verdictCls = isNearMiss
+    ? "badge-warn"
+    : it.verdict_level === "best"
+    ? "badge-good"
+    : it.verdict_level === "good"
+    ? "badge-info"
+    : it.verdict_level === "warn"
+    ? "badge-warn"
+    : "badge-risk";
+
+  const cardCls = isNearMiss
+    ? ""
+    : it.verdict_level === "best"
+    ? "verdict-best"
+    : it.verdict_level === "risk"
+    ? "verdict-risk"
+    : "";
+
+  const thumbHtml = it.image_url
+    ? `<img src="${escapeHtml(it.image_url)}" alt="${escapeHtml(it.name_cn)}" loading="lazy" />`
+    : `<span class="pick-thumb-fallback">${escapeHtml(it.category || "CS2")}</span>`;
+
+  const buyUrl = (it.links && it.links[it.best_platform]) || (it.links && it.links.uuyp) || "#";
+  const encodedName = encodeURIComponent(it.market_hash_name);
+  const tagsHtml = [
+    `<span class="badge ${verdictCls}">${isNearMiss ? "观察池" : escapeHtml(it.verdict)}</span>`,
+    ...(it.positive_tags || []).slice(0, 2).map((t) => `<span class="badge badge-good">${escapeHtml(t)}</span>`),
+    ...(it.risk_tags || []).slice(0, 2).map((t) => `<span class="badge badge-risk">${escapeHtml(t)}</span>`),
+  ].join("");
+
+  return `
+    <article class="pick-card ${cardCls}">
+      <div class="pick-top">
+        <div class="pick-thumb">${thumbHtml}</div>
+        <div class="pick-title-wrap">
+          <div class="pick-name" title="${escapeHtml(it.name_cn)}">${escapeHtml(it.name_cn)}</div>
+          <div class="pick-sub tabular">${escapeHtml(it.market_hash_name)}</div>
+          <div class="tags-row" style="margin-top:4px;">${tagsHtml}</div>
+        </div>
+        <div class="pick-zhe-box">
+          <div class="pick-zhe-val tabular ${ratioClass(it.ratio_sell)}">${it.discount_zhe}折</div>
+          <div class="item-sub tabular">评分 ${Number(it.total_score || 0).toFixed(0)}</div>
+        </div>
+      </div>
+
+      <div class="pick-metrics">
+        <div class="pick-metric-cell">
+          <div class="lbl">${escapeHtml(it.best_platform_label)}买入价</div>
+          <div class="num tabular">${fmtPrice(it.best_buy_price)}</div>
+        </div>
+        <div class="pick-metric-cell">
+          <div class="lbl">7日保守税后</div>
+          <div class="num tabular text-success">${fmtPrice(it.predicted_steam_net_7d || it.steam_net_sell)}</div>
+        </div>
+        <div class="pick-metric-cell">
+          <div class="lbl">买 ${it.recommended_qty} 件省</div>
+          <div class="num tabular text-success">${fmtPrice(it.plan_savings)}</div>
+        </div>
+      </div>
+
+      <div class="pick-advice">${escapeHtml(it.plain_advice)}</div>
+
+      <div class="pick-actions">
+        <a class="btn btn-primary" href="${escapeHtml(buyUrl)}" target="_blank" rel="noopener noreferrer">去${escapeHtml(it.best_platform_label)}</a>
+        <button class="btn" data-smart-hold="${encodedName}" type="button">我已买</button>
+        <button class="btn" data-smart-test="${encodedName}" type="button">测7天</button>
+        <button class="btn" data-smart-detail="${encodedName}" type="button">走势</button>
+      </div>
+    </article>
+  `;
+}
+
+function renderSmartPicksGrid(picks, nearMissPicks = [], maxRatio = 0.75) {
+  const grid = $("smartPicksGrid");
+  if (!picks.length) {
+    const emptyBanner = `
+      <div class="empty-state">
+        <div style="font-size:14px;font-weight:600;margin-bottom:6px;">当前实时行情暂无 ≤ ${Number(maxRatio).toFixed(2)}（${(Number(maxRatio) * 10).toFixed(1)} 折）的稳健标的</div>
+        <div class="muted small" style="margin-bottom:12px;">系统坚持宁缺毋滥原则，不推荐高风险或折扣偏高标的。可稍后刷新，或放宽查看观察池：</div>
+        <div class="inline-actions" style="justify-content:center;">
+          <button id="btnRelaxTo078" class="btn btn-primary" type="button">放宽至 ≤ 0.78 查看观察池</button>
+          <button id="btnShowCheapCases" class="btn" type="button">包含低价武器箱</button>
+        </div>
+      </div>
+    `;
+    const nearHtml = nearMissPicks.length
+      ? nearMissPicks.map((it) => renderSmartPickCard(it, true)).join("")
+      : "";
+    grid.innerHTML = emptyBanner + nearHtml;
+    const relaxBtn = $("btnRelaxTo078");
+    if (relaxBtn) {
+      relaxBtn.addEventListener("click", () => {
+        state.smartMaxRatio = 0.78;
+        $("smartMaxRatioSelect").value = "0.78";
+        loadSmartPicks();
+      });
+    }
+    const casesBtn = $("btnShowCheapCases");
+    if (casesBtn) {
+      casesBtn.addEventListener("click", () => {
+        state.smartIncludeCheapCases = true;
+        $("smartIncludeCheapCases").checked = true;
+        loadSmartPicks();
+      });
+    }
+    return;
+  }
+
+  grid.innerHTML = picks.map((it) => renderSmartPickCard(it, false)).join("");
+}
+
+/* ==================== Full Table ==================== */
+function buildFilterParams() {
+  const params = new URLSearchParams();
+  params.set("strategy", state.strategy);
+  params.set("platform", $("filterPlatform").value || "best");
+  params.set("sort_by", state.sortBy);
+  params.set("sort_dir", state.sortDir);
+  if ($("filterMinPrice").value) params.set("min_price", $("filterMinPrice").value);
+  if ($("filterMaxPrice").value) params.set("max_price", $("filterMaxPrice").value);
+  if ($("filterMaxRatio").value) params.set("max_ratio", $("filterMaxRatio").value);
+  if ($("filterMinVolume").value) params.set("min_volume", $("filterMinVolume").value);
+  if ($("filterSearch").value.trim()) params.set("search", $("filterSearch").value.trim());
+  if ($("filterHideHighRisk").checked) params.set("hide_high_risk", "true");
+  return params.toString();
+}
+
+async function loadRecommendations() {
+  try {
+    const data = await apiFetch(`/api/market/recommendations?${buildFilterParams()}`);
+    state.items = data.items || [];
+    if (state.allItemsForSelect.length === 0 && state.items.length > 0) {
+      state.allItemsForSelect = [...state.items];
+      populateItemSelects(state.allItemsForSelect);
+    }
+
+    const s = data.summary || {};
+    $("kpiTotalItems").textContent = String(s.total_items ?? "--");
+    $("kpiLowestRatio").textContent = s.lowest_ratio != null ? fmtRatio(s.lowest_ratio) : "--";
+    $("kpiLowRiskGood").textContent = `${s.low_risk_good_count ?? 0} 件`;
+    $("kpiUnreadAlerts").textContent = String(s.unread_alerts ?? 0);
+    updateTopbarSummary(s);
+    renderRecommendationsTable();
+  } catch (err) {
+    $("recommendationsBody").innerHTML = `<tr><td colspan="12" class="empty-cell text-danger">${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
+function renderRecommendationsTable() {
+  const tbody = $("recommendationsBody");
+  if (!state.items.length) {
+    tbody.innerHTML = `<tr><td colspan="12" class="empty-cell">没有符合当前筛选条件的饰品</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = state.items
+    .map((it) => {
+      const chg7 = Number(it.change_7d_pct || 0);
+      const chgCls = chg7 >= 0 ? "text-success" : "text-danger";
+      const chgStr = `${chg7 >= 0 ? "+" : ""}${chg7.toFixed(2)}%`;
+
+      const tagsHtml = [
+        ...(it.positive_tags || []).map((t) => `<span class="badge badge-good">${escapeHtml(t)}</span>`),
+        ...(it.risk_tags || []).map((t) => `<span class="badge badge-risk">${escapeHtml(t)}</span>`),
+      ].join("");
+
+      const encodedName = encodeURIComponent(it.market_hash_name);
+      return `
+        <tr>
+          <td>
+            <div class="item-title">${escapeHtml(it.name_cn)}</div>
+            <div class="item-sub tabular">${escapeHtml(it.market_hash_name)}</div>
+          </td>
+          <td><span class="badge badge-info">${escapeHtml(it.best_platform_label)}</span></td>
+          <td class="tabular">${fmtPrice(it.best_buy_price)}</td>
+          <td class="tabular">
+            <div>${fmtPrice(it.steam_sell_price)}</div>
+            <div class="item-sub">税后 ${fmtPrice(it.steam_net_sell)}</div>
+          </td>
+          <td class="tabular ${ratioClass(it.ratio_sell)}">${fmtRatio(it.ratio_sell)}</td>
+          <td class="tabular muted">${fmtRatio(it.ratio_buy)}</td>
+          <td class="tabular ${chgCls}">${chgStr}</td>
+          <td class="tabular">${(Number(it.cv_14d || 0) * 100).toFixed(2)}%</td>
+          <td class="tabular">${it.steam_volume_24h ?? 0}</td>
+          <td>
+            <div class="score-bar-wrap">
+              <strong class="tabular">${Number(it.total_score || 0).toFixed(1)}</strong>
+              <div class="score-bar"><div class="score-bar-fill" style="width:${Math.min(100, it.total_score || 0)}%"></div></div>
+            </div>
+          </td>
+          <td><div class="tags-row">${tagsHtml || '<span class="badge badge-info">正常</span>'}</div></td>
+          <td>
+            <div class="inline-actions">
+              <button class="btn btn-xs btn-primary" data-action="detail" data-name="${encodedName}" type="button">走势</button>
+              <a class="btn btn-xs" href="${escapeHtml(it.links?.uuyp || "#")}" target="_blank" rel="noopener noreferrer">悠悠</a>
+              <a class="btn btn-xs" href="${escapeHtml(it.links?.buff || "#")}" target="_blank" rel="noopener noreferrer">BUFF</a>
+              <button class="btn btn-xs" data-action="quick-hold" data-name="${encodedName}" type="button">记账</button>
+              <button class="btn btn-xs" data-action="quick-alert" data-name="${encodedName}" type="button">预警</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function populateItemSelects(items) {
+  const optionsHtml = items
+    .map((it) => `<option value="${escapeHtml(it.market_hash_name)}">${escapeHtml(it.name_cn)} (${escapeHtml(it.market_hash_name)})</option>`)
+    .join("");
+  $("alertItemSelect").innerHTML = optionsHtml;
+  $("holdingItemSelect").innerHTML = optionsHtml;
+}
+
+function openModal(id) { $(id).classList.remove("hidden"); }
+function closeModal(id) { $(id).classList.add("hidden"); }
+
+async function openItemDetail(marketHashName) {
+  state.currentDetailHash = marketHashName;
+  $("modalVerifyBanner").classList.add("hidden");
+  $("modalItemTitle").textContent = "正在拉取真实趋势曲线...";
+  openModal("detailModal");
+
+  try {
+    const data = await apiFetch(
+      `/api/market/items/${encodeURIComponent(marketHashName)}?strategy=${encodeURIComponent(state.strategy)}`
+    );
+    const it = data.item;
+    const candles = data.candles || [];
+    state.currentDetailCandles = candles;
+
+    $("modalItemTitle").textContent = it.name_cn;
+    $("modalItemSub").textContent = `${it.market_hash_name} · ${it.category || "饰品"} · 数据源 ${it.source}`;
+
+    $("modalMetrics").innerHTML = `
+      <div class="metric-chip"><div class="label">悠悠有品底价</div><div class="val tabular">${fmtPrice(it.uuyp_sell_price)}</div></div>
+      <div class="metric-chip"><div class="label">BUFF 底价</div><div class="val tabular">${fmtPrice(it.buff_sell_price)}</div></div>
+      <div class="metric-chip"><div class="label">C5 / ECO 底价</div><div class="val tabular">${fmtPrice(it.c5_sell_price || it.eco_sell_price)}</div></div>
+      <div class="metric-chip"><div class="label">Steam 在售 / 税后</div><div class="val tabular">${fmtPrice(it.steam_sell_price)} / ${fmtPrice(it.steam_net_sell)}</div></div>
+      <div class="metric-chip"><div class="label">最优挂刀比例</div><div class="val tabular ${ratioClass(it.ratio_sell)}">${fmtRatio(it.ratio_sell)}</div></div>
+      <div class="metric-chip"><div class="label">30日分位 / 日斜率</div><div class="val tabular">${it.price_percentile_30d}% / ${it.slope_pct_per_day >= 0 ? "+" : ""}${it.slope_pct_per_day}%</div></div>
+    `;
+
+    const subs = it.sub_scores || {};
+    $("modalSubScores").innerHTML = [
+      ["挂刀比例分", subs.ratio],
+      ["价格稳健分", subs.stability],
+      ["趋势形态分", subs.trend],
+      ["市场流动分", subs.liquidity],
+    ]
+      .map(
+        ([label, val]) => `
+        <div class="subscore-row">
+          <span class="name">${label}</span>
+          <div class="track"><div class="fill" style="width:${Math.min(100, val || 0)}%"></div></div>
+          <span class="tabular">${Number(val || 0).toFixed(1)}</span>
+        </div>
+      `
+      )
+      .join("");
+
+    $("modalSummaryText").textContent = it.summary || "";
+    $("modalTags").innerHTML = [
+      ...(it.positive_tags || []).map((t) => `<span class="badge badge-good">${escapeHtml(t)}</span>`),
+      ...(it.risk_tags || []).map((t) => `<span class="badge badge-risk">${escapeHtml(t)}</span>`),
+    ].join("");
+
+    $("modalExternalLinks").innerHTML = `
+      <a class="btn btn-xs btn-primary" href="${escapeHtml(it.links.steam)}" target="_blank" rel="noopener noreferrer">Steam 市场</a>
+      <a class="btn btn-xs" href="${escapeHtml(it.links.uuyp)}" target="_blank" rel="noopener noreferrer">悠悠有品</a>
+      <a class="btn btn-xs" href="${escapeHtml(it.links.buff)}" target="_blank" rel="noopener noreferrer">网易 BUFF</a>
+      <a class="btn btn-xs" href="${escapeHtml(it.links.c5)}" target="_blank" rel="noopener noreferrer">C5GAME</a>
+      <a class="btn btn-xs" href="${escapeHtml(it.links.eco)}" target="_blank" rel="noopener noreferrer">ECO</a>
+    `;
+
+    renderTrendChart(candles);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function getThemeColors() {
+  const cs = getComputedStyle(document.documentElement);
+  const read = (v, fb) => cs.getPropertyValue(v).trim() || fb;
+  return {
+    textSecondary: read("--text-secondary", "#4b5563"),
+    textMuted: read("--text-muted", "#71717a"),
+    borderSubtle: read("--border-subtle", "rgba(15,23,42,0.08)"),
+    bgSubtle: read("--bg-subtle", "#f0f1f3"),
+    accent: read("--accent", "#2563eb"),
+    success: read("--success", "#16a34a"),
+    warning: read("--warning", "#d97706"),
+  };
+}
+
+function renderTrendChart(candles) {
+  const host = $("trendChart");
+  const fallbackCanvas = $("trendFallbackCanvas");
+  const dates = candles.map((c) => c.candle_date);
+  const steamArr = candles.map((c) => c.steam_price);
+  const uuypArr = candles.map((c) => c.uuyp_price);
+  const ecoArr = candles.map((c) => c.eco_price);
+  const ratioArr = candles.map((c) => c.ratio_sell);
+  const theme = getThemeColors();
+
+  if (window.echarts) {
+    host.classList.remove("hidden");
+    fallbackCanvas.classList.add("hidden");
+    if (!state.trendChartInstance) {
+      state.trendChartInstance = window.echarts.init(host);
+    }
+    state.trendChartInstance.setOption({
+      backgroundColor: "transparent",
+      tooltip: { trigger: "axis" },
+      legend: {
+        data: ["Steam 价", "悠悠有品", "ECO", "挂刀比例"],
+        textStyle: { color: theme.textSecondary },
+      },
+      grid: { left: 52, right: 56, top: 38, bottom: 28 },
+      xAxis: { type: "category", data: dates, axisLabel: { color: theme.textMuted } },
+      yAxis: [
+        { type: "value", name: "价格 (¥)", axisLabel: { color: theme.textMuted }, splitLine: { lineStyle: { color: theme.borderSubtle } } },
+        {
+          type: "value",
+          name: "挂刀比例",
+          min: (v) => Math.max(0.4, Number((v.min - 0.04).toFixed(2))),
+          max: (v) => Number((v.max + 0.04).toFixed(2)),
+          axisLabel: { color: theme.success },
+          splitLine: { show: false },
+        },
+      ],
+      series: [
+        { name: "Steam 价", type: "line", smooth: true, data: steamArr, lineStyle: { color: theme.accent, width: 2 }, itemStyle: { color: theme.accent } },
+        { name: "悠悠有品", type: "line", smooth: true, data: uuypArr, lineStyle: { color: theme.warning, width: 2 }, itemStyle: { color: theme.warning } },
+        { name: "ECO", type: "line", smooth: true, data: ecoArr, lineStyle: { color: theme.textSecondary, width: 1.5 }, itemStyle: { color: theme.textSecondary } },
+        { name: "挂刀比例", type: "line", yAxisIndex: 1, smooth: true, data: ratioArr, lineStyle: { color: theme.success, type: "dashed", width: 2 }, itemStyle: { color: theme.success } },
+      ],
+    });
+    setTimeout(() => state.trendChartInstance && state.trendChartInstance.resize(), 50);
+    return;
+  }
+
+  host.classList.add("hidden");
+  fallbackCanvas.classList.remove("hidden");
+  const ctx = fallbackCanvas.getContext("2d");
+  const w = fallbackCanvas.width;
+  const h = fallbackCanvas.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = theme.bgSubtle;
+  ctx.fillRect(0, 0, w, h);
+
+  const allPrices = [...steamArr, ...uuypArr, ...ecoArr].filter((v) => v != null);
+  if (!allPrices.length) return;
+  const minP = Math.min(...allPrices) * 0.96;
+  const maxP = Math.max(...allPrices) * 1.04 || 1;
+
+  const drawSeries = (arr, color) => {
+    ctx.beginPath();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    let started = false;
+    arr.forEach((val, i) => {
+      if (val == null) return;
+      const x = 40 + (i / Math.max(1, arr.length - 1)) * (w - 80);
+      const y = h - 30 - ((val - minP) / Math.max(0.01, maxP - minP)) * (h - 60);
+      if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
+    });
+    ctx.stroke();
+  };
+
+  drawSeries(steamArr, theme.accent);
+  drawSeries(uuypArr, theme.warning);
+  drawSeries(ecoArr, theme.textSecondary);
+  ctx.fillStyle = theme.textSecondary;
+  ctx.font = "12px sans-serif";
+  ctx.fillText("蓝: Steam   橙: 悠悠有品   灰: ECO", 40, 20);
+}
+
+async function verifyCurrentItemSteam() {
+  if (!state.currentDetailHash) return;
+  const banner = $("modalVerifyBanner");
+  banner.className = "notice";
+  banner.textContent = "正在请求 Steam 市场实时价格...";
+  banner.classList.remove("hidden");
+
+  try {
+    const res = await apiFetch(
+      `/api/market/items/${encodeURIComponent(state.currentDetailHash)}/verify-steam`,
+      { method: "POST" }
+    );
+    if (!res.ok) {
+      banner.className = "notice err";
+      banner.textContent = res.error || "校对失败";
+      return;
+    }
+    banner.className = "notice ok";
+    const ov = res.steam_overview || {};
+    banner.textContent = `Steam 实时校对成功：最低在售 ${fmtPrice(ov.lowest_price)}，24h 成交 ${ov.volume ?? "--"}，挂刀比例已更新`;
+    await openItemDetail(state.currentDetailHash);
+    await loadSmartPicks();
+  } catch (err) {
+    banner.className = "notice err";
+    banner.textContent = err.message;
+  }
+}
+
+/* ==================== Alerts ==================== */
+async function loadAlerts() {
+  try {
+    const [rulesRes, eventsRes] = await Promise.all([
+      apiFetch("/api/alerts/rules"),
+      apiFetch("/api/alerts/events"),
+    ]);
+    renderAlertRules(rulesRes.rules || []);
+    renderAlertEvents(eventsRes.events || [], eventsRes.unread_count || 0);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function renderAlertRules(rules) {
+  const typeNames = {
+    ratio_below: "挂刀比例 ≤",
+    price_below: "买入价 ≤ ¥",
+    drop_1d_above: "1日跌幅 ≥ %",
+    percentile_below: "30日分位 ≤ %",
+  };
+  const body = $("alertRulesBody");
+  if (!rules.length) {
+    body.innerHTML = `<tr><td colspan="6" class="empty-cell">暂无监控规则</td></tr>`;
+    return;
+  }
+  body.innerHTML = rules
+    .map(
+      (r) => `
+      <tr>
+        <td>${escapeHtml(r.name_cn)}</td>
+        <td>${typeNames[r.rule_type] || r.rule_type}</td>
+        <td>${escapeHtml(r.platform)}</td>
+        <td class="tabular">${r.threshold}</td>
+        <td><span class="badge ${r.enabled ? "badge-good" : "badge-warn"}">${r.enabled ? "启用" : "暂停"}</span></td>
+        <td class="inline-actions">
+          <button class="btn btn-xs" data-toggle-rule="${r.id}" data-enabled="${r.enabled ? 1 : 0}" type="button">${r.enabled ? "暂停" : "启用"}</button>
+          <button class="btn btn-xs btn-danger" data-del-rule="${r.id}" type="button">删除</button>
+        </td>
+      </tr>
+    `
+    )
+    .join("");
+}
+
+function renderAlertEvents(events, unreadCount) {
+  updateTopbarSummary({ unread_alerts: unreadCount, provider_mode: $("providerBadge").textContent.replace("数据源: ", "") });
+  const list = $("alertEventsList");
+  if (!events.length) {
+    list.innerHTML = `<div class="muted small">暂无预警触发记录。你可以添加规则后点击「立即巡检」。</div>`;
+    return;
+  }
+  list.innerHTML = events
+    .map(
+      (e) => `
+      <div class="event-item ${e.is_read ? "" : "unread"}">
+        <div class="event-title">
+          <span>${escapeHtml(e.title)}</span>
+          <span class="muted small tabular">${new Date(e.created_at).toLocaleString()}</span>
+        </div>
+        <div class="small" style="margin-top:4px;">${escapeHtml(e.message)}</div>
+      </div>
+    `
+    )
+    .join("");
+}
+
+/* ==================== Holdings ==================== */
+async function loadHoldings() {
+  try {
+    const data = await apiFetch("/api/holdings");
+    const s = data.summary || {};
+    $("holdActiveCost").textContent = fmtPrice(s.active_cost);
+    $("holdEstSteam").textContent = fmtPrice(s.est_steam_net);
+    $("holdAvgRatio").textContent = s.active_avg_ratio != null ? fmtRatio(s.active_avg_ratio) : "--";
+    $("holdRealizedRatio").textContent = s.sold_avg_ratio != null ? fmtRatio(s.sold_avg_ratio) : "--";
+
+    const body = $("holdingsBody");
+    const list = data.holdings || [];
+    if (!list.length) {
+      body.innerHTML = `<tr><td colspan="7" class="empty-cell">暂无持仓记录，可在「智能推荐」卡片点击「我已买」快速录入</td></tr>`;
+      return;
+    }
+
+    body.innerHTML = list
+      .map((h) => {
+        const isSold = h.status === "sold";
+        const lockLabel = isSold
+          ? `<span class="badge badge-good">已卖出结算</span>`
+          : h.is_unlocked
+          ? `<span class="badge badge-good">已解禁，可上架 Steam</span>`
+          : `<span class="tabular small">剩余 ${h.remaining_hours} 小时</span>`;
+
+        const ratioCell = isSold
+          ? `<span class="tabular ${ratioClass(h.realized_ratio)}">实得 ${fmtRatio(h.realized_ratio)}</span>`
+          : `<span class="tabular ${ratioClass(h.est_ratio)}">预估 ${fmtRatio(h.est_ratio)}</span>`;
+
+        return `
+          <tr>
+            <td>
+              <div class="item-title">${escapeHtml(h.name_cn)}</div>
+              <div class="item-sub tabular">${escapeHtml(h.market_hash_name)}</div>
+            </td>
+            <td><span class="badge badge-info">${escapeHtml(h.buy_platform)}</span> × <span class="tabular">${h.quantity}</span></td>
+            <td class="tabular">
+              <div>${fmtPrice(h.total_cost)}</div>
+              <div class="item-sub">单件 ${fmtPrice(h.buy_price)}</div>
+            </td>
+            <td>
+              ${lockLabel}
+              ${
+                isSold
+                  ? ""
+                  : `<div class="lock-progress"><div class="lock-progress-fill ${h.is_unlocked ? "done" : ""}" style="width:${h.lock_progress_pct}%"></div></div>`
+              }
+            </td>
+            <td class="tabular">
+              <div>${fmtPrice(h.current_steam_sell)}</div>
+              <div class="item-sub">预计到手 ${fmtPrice(isSold ? h.sold_net_proceeds : h.est_total_steam_net)}</div>
+            </td>
+            <td>${ratioCell}</td>
+            <td>
+              <div class="inline-actions">
+                ${
+                  isSold
+                    ? ""
+                    : `<button class="btn btn-xs btn-primary" data-sell-id="${h.id}" data-sell-name="${escapeHtml(h.name_cn)}" data-sell-price="${h.current_steam_sell || ""}" type="button">卖出结算</button>`
+                }
+                <button class="btn btn-xs btn-danger" data-del-holding="${h.id}" type="button">删除</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+/* ==================== Backtest & 7-Day Test Cases ==================== */
+async function loadTestCases() {
+  try {
+    const data = await apiFetch("/api/backtest/cases");
+    const s = data.summary || {};
+    $("btTotalCases").textContent = String(s.total_cases ?? 0);
+    $("btSuccessRate").textContent = s.success_rate_pct != null ? `${s.success_rate_pct}% (${s.success_count}/${s.settled_count})` : "待满7天";
+    $("btAvgZhe").textContent = s.avg_actual_zhe != null ? `${s.avg_actual_zhe}折` : "--";
+    $("btAvgDrift").textContent = s.avg_ratio_drift != null ? `${s.avg_ratio_drift >= 0 ? "+" : ""}${s.avg_ratio_drift.toFixed(4)}` : "--";
+
+    const body = $("testCasesBody");
+    const cases = data.cases || [];
+    if (!cases.length) {
+      body.innerHTML = `<tr><td colspan="7" class="empty-cell">还没有 7 天验证案例，可点击「收录今日推荐到 7 天验证」或卡片上的「测7天」</td></tr>`;
+      return;
+    }
+
+    body.innerHTML = cases
+      .map((c) => {
+        const isSettled = c.status === "settled";
+        const progressHtml = isSettled
+          ? `<span class="badge badge-info">已结算 (${escapeHtml(c.settle_source || "live")})</span>`
+          : c.is_due
+          ? `<span class="badge badge-warn">已满${c.hold_days}天 · 待结算</span>`
+          : `<span class="tabular small">剩余 ${c.remaining_hours} 小时</span><div class="lock-progress"><div class="lock-progress-fill" style="width:${c.progress_pct}%"></div></div>`;
+
+        const priceCol = isSettled
+          ? `<div class="tabular">${fmtPrice(c.actual_steam_sell_price)}</div><div class="item-sub">税后 ${fmtPrice(c.actual_steam_net)}</div>`
+          : `<div class="tabular muted">${fmtPrice(c.preview_steam_price)}</div><div class="item-sub">浮算税后 ${fmtPrice(c.preview_steam_net)}</div>`;
+
+        const ratioVal = isSettled ? c.actual_ratio : c.preview_ratio;
+        const driftVal = isSettled ? c.ratio_drift : c.preview_drift;
+        const driftStr = driftVal != null ? `${driftVal >= 0 ? "+" : ""}${Number(driftVal).toFixed(4)}` : "--";
+        const ratioCol = `
+          <div class="tabular ${ratioClass(ratioVal)}">${isSettled ? "实得" : "现算"} ${fmtRatio(ratioVal)}</div>
+          <div class="item-sub tabular">滑点 ${driftStr}</div>
+        `;
+
+        const verdictBadge = isSettled
+          ? `<span class="badge ${c.is_success ? "badge-good" : "badge-risk"}">${c.is_success ? "达标成功" : "未达标"}</span>`
+          : `<span class="badge ${c.preview_would_succeed ? "badge-good" : "badge-warn"}">${c.preview_would_succeed ? "目前达标" : "暂未达标"}</span>`;
+
+        return `
+          <tr>
+            <td>
+              <div class="item-title">${escapeHtml(c.name_cn)}</div>
+              <div class="item-sub tabular">${escapeHtml(c.market_hash_name)}</div>
+            </td>
+            <td class="tabular">
+              <span class="badge badge-info">${escapeHtml(c.buy_platform)}</span> ${fmtPrice(c.buy_price)}
+            </td>
+            <td>
+              <div class="tabular">${fmtRatio(c.predicted_ratio)}</div>
+              <div class="item-sub">${escapeHtml(c.predicted_verdict || "")} · ${Number(c.predicted_score || 0).toFixed(0)}分</div>
+            </td>
+            <td>${progressHtml}</td>
+            <td>${priceCol}</td>
+            <td>${ratioCol}</td>
+            <td>
+              <div class="inline-actions">
+                ${verdictBadge}
+                ${isSettled ? "" : `<button class="btn btn-xs btn-primary" data-settle-case="${c.id}" type="button">按现价结算</button>`}
+                <button class="btn btn-xs btn-danger" data-del-case="${c.id}" type="button">删除</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function runHistoricalBacktestUI() {
+  const btn = $("btnRunHistoricalBt");
+  btn.disabled = true;
+  btn.textContent = "回测计算中...";
+  try {
+    const res = await apiFetch("/api/backtest/historical", {
+      method: "POST",
+      body: JSON.stringify({
+        hold_days: 7,
+        goal: $("btGoalSelect").value || "safe",
+      }),
+    });
+    const banner = $("btVerdictBanner");
+    banner.className = "notice ok";
+    banner.textContent = res.feasibility_verdict;
+    banner.classList.remove("hidden");
+
+    const rec = res.recommended_cohort || {};
+    const base = res.baseline_cohort || {};
+    const risk = res.high_risk_cohort || {};
+    const grid = $("btCohortsGrid");
+    grid.classList.remove("hidden");
+    grid.innerHTML = `
+      <div class="kpi-card">
+        <div class="kpi-label">推荐组胜率 (≤0.75折且防亏) (${rec.count || 0}笔)</div>
+        <div class="kpi-value tabular text-success">${rec.success_rate_pct != null ? `${rec.success_rate_pct}%` : "--"}</div>
+        <div class="item-sub">平均 ${rec.avg_actual_zhe ?? "--"} 折 · 最差 ${rec.worst_ratio ?? "--"}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">7日卖出价平均误差 (MAE%)</div>
+        <div class="kpi-value tabular text-success">${rec.mae_sell_price_pct != null ? `${rec.mae_sell_price_pct}%` : (base.mae_sell_price_pct != null ? `${base.mae_sell_price_pct}%` : "--")}</div>
+        <div class="item-sub">防亏达标率 ${rec.low_slippage_rate_pct ?? base.low_slippage_rate_pct ?? "--"}% · 最大滑点 ${rec.max_adverse_drift ?? base.max_adverse_drift ?? "--"}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">未筛选对照组胜率 (${base.count || 0}笔)</div>
+        <div class="kpi-value tabular">${base.success_rate_pct != null ? `${base.success_rate_pct}%` : "--"}</div>
+        <div class="item-sub">平均 ${base.avg_actual_zhe ?? "--"} 折 · 高风险组 ${risk.success_rate_pct ?? "--"}%</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">算法胜率提升（超额收益）</div>
+        <div class="kpi-value tabular ${Number(res.alpha_success_lift || 0) >= 0 ? "text-success" : "text-warning"}">${res.alpha_success_lift != null ? `${res.alpha_success_lift >= 0 ? "+" : ""}${res.alpha_success_lift}%` : "--"}</div>
+        <div class="item-sub">覆盖饰品数 ${res.items_tested} 件</div>
+      </div>
+    `;
+
+    const samples = res.samples || [];
+    const body = $("btSamplesBody");
+    if (!samples.length) {
+      body.innerHTML = `<tr><td colspan="8" class="empty-cell">历史 K 线不足 11 天，请先点击「扩充真实历史样本」拉取曲线后重试</td></tr>`;
+      return;
+    }
+    body.innerHTML = samples
+      .map((s) => {
+        const errVal = s.sell_price_error_pct;
+        const errCls = errVal != null && errVal < -5 ? "text-danger" : "text-success";
+        const errStr = errVal != null ? `${errVal >= 0 ? "+" : ""}${errVal}%` : "--";
+        return `
+          <tr>
+            <td>${escapeHtml(s.name_cn)}</td>
+            <td class="tabular small">${escapeHtml(s.entry_date)} → ${escapeHtml(s.exit_date)}</td>
+            <td class="tabular">${fmtPrice(s.buy_price)}</td>
+            <td class="tabular">${fmtPrice(s.exit_steam_price)}</td>
+            <td class="tabular">${Number(s.predicted_ratio).toFixed(4)} → <strong class="${ratioClass(s.actual_ratio)}">${s.actual_zhe}折</strong></td>
+            <td class="tabular ${errCls}">${errStr}</td>
+            <td><span class="tabular">${Number(s.total_score).toFixed(0)}分</span> · ${s.is_recommended ? '<span class="badge badge-good">推荐组</span>' : '<span class="badge badge-warn">非推荐</span>'}</td>
+            <td><span class="badge ${s.is_success ? "badge-good" : "badge-risk"}">${s.is_success ? "成功" : "未达标"}</span></td>
+          </tr>
+        `;
+      })
+      .join("");
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "运行历史 7 天回测";
+  }
+}
+
+/* ==================== Settings ==================== */
+async function loadSettings() {
+  try {
+    syncThemeIcons();
+    const data = await apiFetch("/api/settings");
+    const st = data.settings || {};
+    $("settingProviderMode").value = st.provider_mode || "hybrid";
+    $("settingCsqaqToken").value = st.csqaq_token_masked || "";
+    $("settingSteamdtKey").value = st.steamdt_api_key_masked || "";
+    $("settingPollMinutes").value = st.poll_interval_minutes || 15;
+    $("settingWebhookUrl").value = st.webhook_url || "";
+    $("settingAutoStart").checked = Boolean(st.auto_start);
+    $("settingMinimizeToTray").checked = st.minimize_to_tray !== false;
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function saveSettings(syncAfter = false) {
+  try {
+    const payload = {
+      provider_mode: $("settingProviderMode").value,
+      csqaq_token: $("settingCsqaqToken").value,
+      steamdt_api_key: $("settingSteamdtKey").value,
+      poll_interval_minutes: Number($("settingPollMinutes").value || 15),
+      webhook_url: $("settingWebhookUrl").value,
+      auto_start: $("settingAutoStart").checked,
+      minimize_to_tray: $("settingMinimizeToTray").checked,
+    };
+    await apiFetch("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+    showToast("设置已保存");
+    if (syncAfter) {
+      await triggerManualSync();
+    } else {
+      await loadSmartPicks();
+    }
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function testProviderConn(provider, tokenInputId) {
+  const banner = $("providerTestResult");
+  banner.className = "notice";
+  banner.textContent = `正在测试 ${provider} 连通性...`;
+  banner.classList.remove("hidden");
+  try {
+    const res = await apiFetch("/api/settings/test-provider", {
+      method: "POST",
+      body: JSON.stringify({ provider, token: $(tokenInputId).value }),
+    });
+    banner.className = `notice ${res.ok ? "ok" : "err"}`;
+    banner.textContent = res.message || (res.ok ? "连接成功" : "连接失败");
+  } catch (err) {
+    banner.className = "notice err";
+    banner.textContent = err.message;
+  }
+}
+
+async function triggerManualSync() {
+  const btn = $("btnManualSync");
+  btn.disabled = true;
+  const span = btn.querySelector("span");
+  if (span) span.textContent = "同步中...";
+  try {
+    const res = await apiFetch("/api/settings/sync", { method: "POST" });
+    showToast(res.message || "同步完成");
+    if (res.triggered_alerts > 0 && "Notification" in window && Notification.permission === "granted") {
+      new Notification("Steam 倒余额助手预警", {
+        body: `本次刷新触发了 ${res.triggered_alerts} 条价格/挂刀比例提醒`,
+      });
+    }
+    await loadSmartPicks();
+    await loadRecommendations();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+    if (span) span.textContent = "刷新行情";
+  }
+}
+
+function prefillHoldingFromItem(item) {
+  document.querySelector('.nav-item[data-tab="holdings"]').click();
+  $("holdingItemSelect").value = item.market_hash_name;
+  $("holdingPlatform").value = item.best_platform || "uuyp";
+  $("holdingBuyPrice").value = item.best_buy_price || "";
+  $("holdingQty").value = item.recommended_qty || 1;
+  showToast(`已填入 ${item.name_cn}，核对数量与单价后点「记入持仓账本」`);
+}
+
+function wireEvents() {
+  $("btnThemeToggle").addEventListener("click", toggleLightDark);
+  $("settingThemePref").addEventListener("change", (e) => applyTheme(e.target.value));
+  $("settingUiStyle").addEventListener("change", (e) => applyStyle(e.target.value));
+  $("btnManualSync").addEventListener("click", triggerManualSync);
+
+  let budgetTimer = null;
+  $("smartBudgetInput").addEventListener("input", () => {
+    clearTimeout(budgetTimer);
+    budgetTimer = setTimeout(() => {
+      state.smartBudget = Math.max(10, Number($("smartBudgetInput").value || 500));
+      document.querySelectorAll("#quickBudgetBtns .seg-btn").forEach((p) => {
+        p.classList.toggle("active", Number(p.dataset.budget) === state.smartBudget);
+      });
+      loadSmartPicks();
+    }, 220);
+  });
+
+  document.querySelectorAll("#quickBudgetBtns .seg-btn").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      state.smartBudget = Number(pill.dataset.budget);
+      $("smartBudgetInput").value = state.smartBudget;
+      document.querySelectorAll("#quickBudgetBtns .seg-btn").forEach((p) => p.classList.toggle("active", p === pill));
+      loadSmartPicks();
+    });
+  });
+
+  document.querySelectorAll("#smartGoalPills .seg-btn").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      state.smartGoal = pill.dataset.goal;
+      document.querySelectorAll("#smartGoalPills .seg-btn").forEach((p) => p.classList.toggle("active", p === pill));
+      loadSmartPicks();
+    });
+  });
+
+  $("smartPlatformSelect").addEventListener("change", () => {
+    state.smartPlatform = $("smartPlatformSelect").value;
+    loadSmartPicks();
+  });
+
+  $("smartMaxRatioSelect").addEventListener("change", () => {
+    state.smartMaxRatio = Number($("smartMaxRatioSelect").value || 0.75);
+    loadSmartPicks();
+  });
+
+  $("smartIncludeCheapCases").addEventListener("change", () => {
+    state.smartIncludeCheapCases = $("smartIncludeCheapCases").checked;
+    loadSmartPicks();
+  });
+
+  $("smartPicksGrid").addEventListener("click", async (e) => {
+    const holdBtn = e.target.closest("button[data-smart-hold]");
+    const testBtn = e.target.closest("button[data-smart-test]");
+    const detailBtn = e.target.closest("button[data-smart-detail]");
+    if (holdBtn) {
+      const name = decodeURIComponent(holdBtn.dataset.smartHold);
+      const item = state.smartPicks.find((x) => x.market_hash_name === name);
+      if (item) prefillHoldingFromItem(item);
+    } else if (testBtn) {
+      const name = decodeURIComponent(testBtn.dataset.smartTest);
+      const item = state.smartPicks.find((x) => x.market_hash_name === name);
+      if (item) {
+        try {
+          await apiFetch("/api/backtest/cases", {
+            method: "POST",
+            body: JSON.stringify({
+              market_hash_name: item.market_hash_name,
+              buy_platform: item.best_platform,
+              buy_price: item.best_buy_price,
+              goal: state.smartGoal,
+              note: "来自首页推荐卡片一键测试",
+            }),
+          });
+          showToast(`已将 ${item.name_cn} 加入「算法验证」，7 天后自动检验`);
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+    } else if (detailBtn) {
+      openItemDetail(decodeURIComponent(detailBtn.dataset.smartDetail));
+    }
+  });
+
+  document.querySelectorAll("#strategyPills .seg-btn").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      state.strategy = pill.dataset.strategy;
+      document.querySelectorAll("#strategyPills .seg-btn").forEach((p) => p.classList.toggle("active", p === pill));
+      loadRecommendations();
+    });
+  });
+
+  document.querySelectorAll("th.sortable").forEach((th) => {
+    th.addEventListener("click", () => {
+      const field = th.dataset.sort;
+      if (state.sortBy === field) {
+        state.sortDir = state.sortDir === "desc" ? "asc" : "desc";
+      } else {
+        state.sortBy = field;
+        state.sortDir = field === "ratio_sell" || field === "ratio_buy" || field === "cv_14d" ? "asc" : "desc";
+      }
+      document.querySelectorAll("th.sortable").forEach((el) => el.classList.toggle("active-sort", el === th));
+      loadRecommendations();
+    });
+  });
+
+  $("btnApplyFilters").addEventListener("click", loadRecommendations);
+  $("filterPlatform").addEventListener("change", loadRecommendations);
+  $("filterHideHighRisk").addEventListener("change", loadRecommendations);
+  $("filterSearch").addEventListener("keydown", (e) => { if (e.key === "Enter") loadRecommendations(); });
+  $("btnResetFilters").addEventListener("click", () => {
+    $("filterPlatform").value = "best";
+    $("filterMinPrice").value = "";
+    $("filterMaxPrice").value = "";
+    $("filterMaxRatio").value = "";
+    $("filterMinVolume").value = "";
+    $("filterSearch").value = "";
+    $("filterHideHighRisk").checked = false;
+    loadRecommendations();
+  });
+
+  $("recommendationsBody").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-action]");
+    if (!btn) return;
+    const hashName = decodeURIComponent(btn.dataset.name);
+    const item = state.items.find((x) => x.market_hash_name === hashName);
+    const action = btn.dataset.action;
+
+    if (action === "detail") {
+      openItemDetail(hashName);
+    } else if (action === "quick-hold" && item) {
+      prefillHoldingFromItem(item);
+    } else if (action === "quick-alert" && item) {
+      document.querySelector('.nav-item[data-tab="alerts"]').click();
+      $("alertItemSelect").value = item.market_hash_name;
+      $("alertRuleType").value = "ratio_below";
+      $("alertThreshold").value = item.ratio_sell ? Math.max(0.5, Number((item.ratio_sell - 0.02).toFixed(2))) : 0.72;
+      showToast(`已选中 ${item.name_cn}，请设置阈值后添加规则`);
+    }
+  });
+
+  document.querySelectorAll("[data-close-modal]").forEach((el) => {
+    el.addEventListener("click", () => closeModal(el.dataset.closeModal));
+  });
+  $("btnVerifySteam").addEventListener("click", verifyCurrentItemSteam);
+
+  $("btnNotifyPerm").addEventListener("click", async () => {
+    if (!("Notification" in window)) { showToast("当前浏览器不支持桌面通知"); return; }
+    const perm = await Notification.requestPermission();
+    showToast(perm === "granted" ? "已开启桌面提醒" : `通知权限状态: ${perm}`);
+  });
+
+  $("btnEvalAlerts").addEventListener("click", async () => {
+    const res = await apiFetch("/api/alerts/evaluate", { method: "POST" });
+    showToast(`巡检完成，新触发 ${res.triggered_count} 条预警`);
+    await loadAlerts();
+  });
+
+  $("btnReadAllAlerts").addEventListener("click", async () => {
+    await apiFetch("/api/alerts/events/read-all", { method: "POST" });
+    await loadAlerts();
+  });
+
+  $("alertRuleForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await apiFetch("/api/alerts/rules", {
+        method: "POST",
+        body: JSON.stringify({
+          market_hash_name: $("alertItemSelect").value,
+          rule_type: $("alertRuleType").value,
+          platform: $("alertPlatform").value,
+          threshold: Number($("alertThreshold").value),
+          note: $("alertNote").value,
+        }),
+      });
+      $("alertNote").value = "";
+      showToast("监控规则已添加");
+      await loadAlerts();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("alertRulesBody").addEventListener("click", async (e) => {
+    const toggleBtn = e.target.closest("button[data-toggle-rule]");
+    const delBtn = e.target.closest("button[data-del-rule]");
+    if (toggleBtn) {
+      await apiFetch(`/api/alerts/rules/${toggleBtn.dataset.toggleRule}`, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled: toggleBtn.dataset.enabled !== "1" }),
+      });
+      await loadAlerts();
+    } else if (delBtn) {
+      await apiFetch(`/api/alerts/rules/${delBtn.dataset.delRule}`, { method: "DELETE" });
+      await loadAlerts();
+    }
+  });
+
+  $("holdingForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await apiFetch("/api/holdings", {
+        method: "POST",
+        body: JSON.stringify({
+          market_hash_name: $("holdingItemSelect").value,
+          buy_platform: $("holdingPlatform").value,
+          buy_price: Number($("holdingBuyPrice").value),
+          quantity: Number($("holdingQty").value || 1),
+          trade_lock_days: Number($("holdingLockDays").value || 7),
+          note: $("holdingNote").value,
+        }),
+      });
+      $("holdingNote").value = "";
+      showToast("持仓记录已保存");
+      await loadHoldings();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("holdingsBody").addEventListener("click", async (e) => {
+    const sellBtn = e.target.closest("button[data-sell-id]");
+    const delBtn = e.target.closest("button[data-del-holding]");
+    if (sellBtn) {
+      $("sellHoldingId").value = sellBtn.dataset.sellId;
+      $("sellItemLabel").textContent = `饰品: ${sellBtn.dataset.sellName}`;
+      $("sellSteamPrice").value = sellBtn.dataset.sellPrice || "";
+      $("sellNetOverride").value = "";
+      openModal("sellModal");
+    } else if (delBtn) {
+      await apiFetch(`/api/holdings/${delBtn.dataset.delHolding}`, { method: "DELETE" });
+      await loadHoldings();
+    }
+  });
+
+  $("sellForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const id = $("sellHoldingId").value;
+    const overrideVal = $("sellNetOverride").value.trim();
+    try {
+      await apiFetch(`/api/holdings/${id}/sell`, {
+        method: "POST",
+        body: JSON.stringify({
+          sold_steam_price: Number($("sellSteamPrice").value),
+          sold_net_proceeds: overrideVal ? Number(overrideVal) : null,
+        }),
+      });
+      closeModal("sellModal");
+      showToast("已结算并更新实现比例");
+      await loadHoldings();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("settingsForm").addEventListener("submit", (e) => { e.preventDefault(); saveSettings(false); });
+  $("btnSettingsSync").addEventListener("click", () => saveSettings(true));
+  $("btnTestCsqaq").addEventListener("click", () => testProviderConn("csqaq", "settingCsqaqToken"));
+  $("btnTestSteamdt").addEventListener("click", () => testProviderConn("steamdt", "settingSteamdtKey"));
+
+  $("btnCaptureTop3").addEventListener("click", async () => {
+    try {
+      const res = await apiFetch("/api/backtest/cases/capture-top", {
+        method: "POST",
+        body: JSON.stringify({
+          top_n: 3,
+          budget: state.smartBudget || 500,
+          goal: state.smartGoal || "safe",
+          platform: state.smartPlatform || "best",
+          max_ratio: state.smartMaxRatio || 0.75,
+        }),
+      });
+      showToast(`已收录 ${res.captured_count} 个推荐到 7 天验证列表`);
+      await loadTestCases();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("btnSettleDue").addEventListener("click", async () => {
+    const res = await apiFetch("/api/backtest/cases/settle-due", { method: "POST" });
+    showToast(`已完成 ${res.settled_count} 个到期测试案例的结算`);
+    await loadTestCases();
+  });
+
+  $("btnEnrichHistory").addEventListener("click", async () => {
+    const btn = $("btnEnrichHistory");
+    btn.disabled = true;
+    btn.textContent = "拉取中(约15秒)...";
+    try {
+      const res = await apiFetch("/api/backtest/enrich-history", {
+        method: "POST",
+        body: JSON.stringify({ limit: 8 }),
+      });
+      showToast(res.message || "历史样本已扩充");
+      await runHistoricalBacktestUI();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "扩充真实历史样本";
+    }
+  });
+
+  $("btnRunHistoricalBt").addEventListener("click", runHistoricalBacktestUI);
+
+  $("testCasesBody").addEventListener("click", async (e) => {
+    const settleBtn = e.target.closest("button[data-settle-case]");
+    const delBtn = e.target.closest("button[data-del-case]");
+    if (settleBtn) {
+      await apiFetch(`/api/backtest/cases/${settleBtn.dataset.settleCase}/settle`, {
+        method: "POST",
+        body: JSON.stringify({ verify_live_steam: false }),
+      });
+      showToast("已按当前 Steam 市场价结算该案例");
+      await loadTestCases();
+    } else if (delBtn) {
+      await apiFetch(`/api/backtest/cases/${delBtn.dataset.delCase}`, { method: "DELETE" });
+      await loadTestCases();
+    }
+  });
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  syncThemeIcons();
+  initTabs();
+  wireEvents();
+  loadSmartPicks();
+  loadRecommendations();
+});

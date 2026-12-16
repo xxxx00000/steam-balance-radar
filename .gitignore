@@ -1,0 +1,28 @@
+# Local database, logs, and user API credentials
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Build & binary artifacts
+build/
+dist/
+*.exe
+*.spec
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

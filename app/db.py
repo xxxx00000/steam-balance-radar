@@ -1,0 +1,790 @@
+"""SQLite database initialization, idempotent migrations, and repository helpers."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from app.config import DEFAULT_POLL_MINUTES, get_db_path
+
+DEFAULT_SETTINGS: dict[str, str] = {
+    "provider_mode": "demo",
+    "csqaq_token": "",
+    "steamdt_api_key": "",
+    "poll_interval_minutes": str(DEFAULT_POLL_MINUTES),
+    "webhook_url": "",
+    "steam_verify_enabled": "true",
+    "last_sync_at": "",
+    "last_sync_status": "idle",
+    "last_sync_message": "",
+    "auto_start": "false",
+    "minimize_to_tray": "true",
+}
+
+
+def utc_now_iso() -> str:
+    """Return the current UTC timestamp in ISO-8601 format."""
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _resolve_path(db_path: str | Path | None) -> Path:
+    if db_path is not None:
+        p = Path(db_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+    return get_db_path()
+
+
+@contextmanager
+def get_conn(db_path: str | Path | None = None) -> Iterator[sqlite3.Connection]:
+    """Yield a configured SQLite connection with row factory and WAL mode."""
+    path = _resolve_path(db_path)
+    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    """Idempotently add missing columns to an existing SQLite table."""
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for col_name, col_type in columns.items():
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}")
+
+
+def init_db(db_path: str | Path | None = None) -> None:
+    """Create database schema, apply idempotent column migrations, and seed defaults."""
+    with get_conn(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS items (
+                market_hash_name TEXT PRIMARY KEY,
+                name_cn TEXT NOT NULL,
+                category TEXT,
+                rarity TEXT,
+                csqaq_good_id INTEGER,
+                uuyp_id TEXT,
+                buff_id TEXT,
+                c5_id TEXT,
+                image_url TEXT,
+                updated_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS price_snapshots (
+                market_hash_name TEXT PRIMARY KEY,
+                steam_sell_price REAL,
+                steam_buy_price REAL,
+                steam_volume_24h INTEGER,
+                steam_buy_num INTEGER,
+                uuyp_sell_price REAL,
+                uuyp_buy_price REAL,
+                uuyp_sell_num INTEGER,
+                eco_sell_price REAL,
+                eco_sell_num INTEGER,
+                buff_sell_price REAL,
+                buff_sell_num INTEGER,
+                c5_sell_price REAL,
+                c5_sell_num INTEGER,
+                change_1d_hint REAL,
+                change_7d_hint REAL,
+                change_30d_hint REAL,
+                source TEXT,
+                updated_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS history_candles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                market_hash_name TEXT NOT NULL,
+                candle_date TEXT NOT NULL,
+                steam_price REAL,
+                uuyp_price REAL,
+                eco_price REAL,
+                buff_price REAL,
+                volume INTEGER,
+                UNIQUE(market_hash_name, candle_date)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_history_item_date
+                ON history_candles(market_hash_name, candle_date);
+
+            CREATE TABLE IF NOT EXISTS alert_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                market_hash_name TEXT NOT NULL,
+                rule_type TEXT NOT NULL,
+                platform TEXT NOT NULL DEFAULT 'best',
+                threshold REAL NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                note TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                last_triggered_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS alert_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rule_id INTEGER,
+                market_hash_name TEXT NOT NULL,
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                metric_value REAL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS holdings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                market_hash_name TEXT NOT NULL,
+                name_cn TEXT NOT NULL,
+                buy_platform TEXT NOT NULL,
+                buy_price REAL NOT NULL,
+                quantity INTEGER NOT NULL DEFAULT 1,
+                bought_at TEXT NOT NULL,
+                trade_lock_days INTEGER NOT NULL DEFAULT 7,
+                status TEXT NOT NULL DEFAULT 'holding',
+                sold_steam_price REAL,
+                sold_net_proceeds REAL,
+                sold_at TEXT,
+                note TEXT DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS test_cases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                market_hash_name TEXT NOT NULL,
+                name_cn TEXT NOT NULL,
+                buy_platform TEXT NOT NULL,
+                buy_price REAL NOT NULL,
+                quantity INTEGER NOT NULL DEFAULT 1,
+                target_steam_price REAL,
+                target_steam_net REAL,
+                predicted_ratio REAL,
+                predicted_score REAL,
+                predicted_verdict TEXT DEFAULT '',
+                strategy_goal TEXT DEFAULT 'safe',
+                hold_days INTEGER NOT NULL DEFAULT 7,
+                created_at TEXT NOT NULL,
+                settle_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                actual_steam_sell_price REAL,
+                actual_steam_net REAL,
+                actual_ratio REAL,
+                ratio_drift REAL,
+                is_success INTEGER,
+                settled_at TEXT,
+                settle_source TEXT DEFAULT '',
+                note TEXT DEFAULT ''
+            );
+            """
+        )
+
+        # Safe migrations for pre-existing databases
+        _ensure_columns(
+            conn,
+            "items",
+            {
+                "uuyp_id": "TEXT",
+                "buff_id": "TEXT",
+                "c5_id": "TEXT",
+            },
+        )
+        _ensure_columns(
+            conn,
+            "price_snapshots",
+            {
+                "c5_sell_price": "REAL",
+                "c5_sell_num": "INTEGER",
+                "steam_buy_num": "INTEGER",
+                "change_1d_hint": "REAL",
+                "change_7d_hint": "REAL",
+                "change_30d_hint": "REAL",
+            },
+        )
+
+        for key, value in DEFAULT_SETTINGS.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                (key, value),
+            )
+
+
+def get_all_settings(db_path: str | Path | None = None) -> dict[str, str]:
+    """Fetch all settings merged over defaults."""
+    result = dict(DEFAULT_SETTINGS)
+    with get_conn(db_path) as conn:
+        rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        for row in rows:
+            result[row["key"]] = row["value"]
+    return result
+
+
+def get_setting(key: str, default: str = "", db_path: str | Path | None = None) -> str:
+    """Fetch a single setting value."""
+    with get_conn(db_path) as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        if row is not None:
+            return str(row["value"])
+    return DEFAULT_SETTINGS.get(key, default)
+
+
+def update_settings(updates: dict[str, str], db_path: str | Path | None = None) -> None:
+    """Persist multiple setting key-value pairs."""
+    with get_conn(db_path) as conn:
+        for key, value in updates.items():
+            conn.execute(
+                """
+                INSERT INTO settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, str(value)),
+            )
+
+
+def count_items(db_path: str | Path | None = None) -> int:
+    """Return total catalog items stored in DB."""
+    with get_conn(db_path) as conn:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM items").fetchone()
+        return int(row["cnt"]) if row else 0
+
+
+def clear_demo_market_data(db_path: str | Path | None = None) -> None:
+    """Remove leftover demo snapshots and demo-only eco prices when switching to live APIs."""
+    with get_conn(db_path) as conn:
+        demo_names = [
+            r["market_hash_name"]
+            for r in conn.execute("SELECT market_hash_name FROM price_snapshots WHERE source = 'demo'").fetchall()
+        ]
+        if demo_names:
+            placeholders = ",".join("?" for _ in demo_names)
+            conn.execute(f"DELETE FROM history_candles WHERE market_hash_name IN ({placeholders})", demo_names)
+            conn.execute(f"DELETE FROM price_snapshots WHERE market_hash_name IN ({placeholders})", demo_names)
+        # Clear any stale demo eco_sell_price / eco_price from rows now updated by live sources
+        conn.execute("UPDATE price_snapshots SET eco_sell_price = NULL, eco_sell_num = NULL WHERE source != 'demo'")
+        conn.execute("UPDATE history_candles SET eco_price = NULL")
+
+
+def upsert_items_and_snapshots(
+    items_data: list[dict[str, Any]],
+    snapshots_data: list[dict[str, Any]],
+    db_path: str | Path | None = None,
+) -> None:
+    """Batch upsert items metadata and latest price snapshots without wiping existing optional fields."""
+    if not items_data and not snapshots_data:
+        return
+    with get_conn(db_path) as conn:
+        if items_data:
+            conn.executemany(
+                """
+                INSERT INTO items (
+                    market_hash_name, name_cn, category, rarity, csqaq_good_id,
+                    uuyp_id, buff_id, c5_id, image_url, updated_at
+                ) VALUES (
+                    :market_hash_name, :name_cn, :category, :rarity, :csqaq_good_id,
+                    :uuyp_id, :buff_id, :c5_id, :image_url, :updated_at
+                )
+                ON CONFLICT(market_hash_name) DO UPDATE SET
+                    name_cn = CASE
+                        WHEN excluded.name_cn IS NOT NULL AND excluded.name_cn != '' THEN excluded.name_cn
+                        ELSE items.name_cn
+                    END,
+                    category = COALESCE(NULLIF(excluded.category, ''), items.category),
+                    rarity = COALESCE(NULLIF(excluded.rarity, ''), items.rarity),
+                    csqaq_good_id = COALESCE(excluded.csqaq_good_id, items.csqaq_good_id),
+                    uuyp_id = COALESCE(NULLIF(excluded.uuyp_id, ''), items.uuyp_id),
+                    buff_id = COALESCE(NULLIF(excluded.buff_id, ''), items.buff_id),
+                    c5_id = COALESCE(NULLIF(excluded.c5_id, ''), items.c5_id),
+                    image_url = COALESCE(NULLIF(excluded.image_url, ''), items.image_url),
+                    updated_at = excluded.updated_at
+                """,
+                items_data,
+            )
+        if snapshots_data:
+            conn.executemany(
+                """
+                INSERT INTO price_snapshots (
+                    market_hash_name, steam_sell_price, steam_buy_price, steam_volume_24h, steam_buy_num,
+                    uuyp_sell_price, uuyp_buy_price, uuyp_sell_num,
+                    eco_sell_price, eco_sell_num,
+                    buff_sell_price, buff_sell_num,
+                    c5_sell_price, c5_sell_num,
+                    change_1d_hint, change_7d_hint, change_30d_hint,
+                    source, updated_at
+                ) VALUES (
+                    :market_hash_name, :steam_sell_price, :steam_buy_price, :steam_volume_24h, :steam_buy_num,
+                    :uuyp_sell_price, :uuyp_buy_price, :uuyp_sell_num,
+                    :eco_sell_price, :eco_sell_num,
+                    :buff_sell_price, :buff_sell_num,
+                    :c5_sell_price, :c5_sell_num,
+                    :change_1d_hint, :change_7d_hint, :change_30d_hint,
+                    :source, :updated_at
+                )
+                ON CONFLICT(market_hash_name) DO UPDATE SET
+                    steam_sell_price = COALESCE(excluded.steam_sell_price, price_snapshots.steam_sell_price),
+                    steam_buy_price = COALESCE(excluded.steam_buy_price, price_snapshots.steam_buy_price),
+                    steam_volume_24h = COALESCE(excluded.steam_volume_24h, price_snapshots.steam_volume_24h),
+                    steam_buy_num = COALESCE(excluded.steam_buy_num, price_snapshots.steam_buy_num),
+                    uuyp_sell_price = COALESCE(excluded.uuyp_sell_price, price_snapshots.uuyp_sell_price),
+                    uuyp_buy_price = COALESCE(excluded.uuyp_buy_price, price_snapshots.uuyp_buy_price),
+                    uuyp_sell_num = COALESCE(excluded.uuyp_sell_num, price_snapshots.uuyp_sell_num),
+                    eco_sell_price = COALESCE(excluded.eco_sell_price, price_snapshots.eco_sell_price),
+                    eco_sell_num = COALESCE(excluded.eco_sell_num, price_snapshots.eco_sell_num),
+                    buff_sell_price = COALESCE(excluded.buff_sell_price, price_snapshots.buff_sell_price),
+                    buff_sell_num = COALESCE(excluded.buff_sell_num, price_snapshots.buff_sell_num),
+                    c5_sell_price = COALESCE(excluded.c5_sell_price, price_snapshots.c5_sell_price),
+                    c5_sell_num = COALESCE(excluded.c5_sell_num, price_snapshots.c5_sell_num),
+                    change_1d_hint = COALESCE(excluded.change_1d_hint, price_snapshots.change_1d_hint),
+                    change_7d_hint = COALESCE(excluded.change_7d_hint, price_snapshots.change_7d_hint),
+                    change_30d_hint = COALESCE(excluded.change_30d_hint, price_snapshots.change_30d_hint),
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                snapshots_data,
+            )
+
+
+def upsert_candles(candles_data: list[dict[str, Any]], db_path: str | Path | None = None) -> None:
+    """Batch upsert daily history candles."""
+    if not candles_data:
+        return
+    with get_conn(db_path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO history_candles (
+                market_hash_name, candle_date, steam_price, uuyp_price, eco_price, buff_price, volume
+            ) VALUES (
+                :market_hash_name, :candle_date, :steam_price, :uuyp_price, :eco_price, :buff_price, :volume
+            )
+            ON CONFLICT(market_hash_name, candle_date) DO UPDATE SET
+                steam_price = COALESCE(excluded.steam_price, history_candles.steam_price),
+                uuyp_price = COALESCE(excluded.uuyp_price, history_candles.uuyp_price),
+                eco_price = COALESCE(excluded.eco_price, history_candles.eco_price),
+                buff_price = COALESCE(excluded.buff_price, history_candles.buff_price),
+                volume = COALESCE(excluded.volume, history_candles.volume)
+            """,
+            candles_data,
+        )
+
+
+def fetch_all_items_with_snapshots(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return joined items and latest price snapshots."""
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT i.*, p.steam_sell_price, p.steam_buy_price, p.steam_volume_24h, p.steam_buy_num,
+                   p.uuyp_sell_price, p.uuyp_buy_price, p.uuyp_sell_num,
+                   p.eco_sell_price, p.eco_sell_num,
+                   p.buff_sell_price, p.buff_sell_num,
+                   p.c5_sell_price, p.c5_sell_num,
+                   p.change_1d_hint, p.change_7d_hint, p.change_30d_hint,
+                   p.source, p.updated_at AS snapshot_updated_at
+            FROM items i
+            JOIN price_snapshots p ON i.market_hash_name = p.market_hash_name
+            ORDER BY i.market_hash_name ASC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def fetch_item_detail(market_hash_name: str, db_path: str | Path | None = None) -> dict[str, Any] | None:
+    """Return a single joined item + snapshot record."""
+    with get_conn(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT i.*, p.steam_sell_price, p.steam_buy_price, p.steam_volume_24h, p.steam_buy_num,
+                   p.uuyp_sell_price, p.uuyp_buy_price, p.uuyp_sell_num,
+                   p.eco_sell_price, p.eco_sell_num,
+                   p.buff_sell_price, p.buff_sell_num,
+                   p.c5_sell_price, p.c5_sell_num,
+                   p.change_1d_hint, p.change_7d_hint, p.change_30d_hint,
+                   p.source, p.updated_at AS snapshot_updated_at
+            FROM items i
+            JOIN price_snapshots p ON i.market_hash_name = p.market_hash_name
+            WHERE i.market_hash_name = ?
+            """,
+            (market_hash_name,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def fetch_candles_grouped(days: int = 30, db_path: str | Path | None = None) -> dict[str, list[dict[str, Any]]]:
+    """Return recent history candles grouped by market_hash_name in ascending date order."""
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT market_hash_name, candle_date, steam_price, uuyp_price, eco_price, buff_price, volume
+            FROM history_candles
+            ORDER BY market_hash_name ASC, candle_date ASC
+            """
+        ).fetchall()
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        item_candles = grouped.setdefault(row["market_hash_name"], [])
+        item_candles.append(dict(row))
+    if days > 0:
+        for key, series in grouped.items():
+            if len(series) > days:
+                grouped[key] = series[-days:]
+    return grouped
+
+
+def fetch_item_candles(
+    market_hash_name: str,
+    days: int = 30,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return recent history candles for one item in ascending date order."""
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT market_hash_name, candle_date, steam_price, uuyp_price, eco_price, buff_price, volume
+            FROM history_candles
+            WHERE market_hash_name = ?
+            ORDER BY candle_date DESC
+            LIMIT ?
+            """,
+            (market_hash_name, days),
+        ).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+def update_snapshot_steam_price(
+    market_hash_name: str,
+    steam_sell_price: float | None,
+    steam_volume_24h: int | None,
+    db_path: str | Path | None = None,
+) -> None:
+    """Update Steam sell price and optional 24h volume after live verification."""
+    now = utc_now_iso()
+    with get_conn(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE price_snapshots
+            SET steam_sell_price = COALESCE(?, steam_sell_price),
+                steam_volume_24h = COALESCE(?, steam_volume_24h),
+                updated_at = ?
+            WHERE market_hash_name = ?
+            """,
+            (steam_sell_price, steam_volume_24h, now, market_hash_name),
+        )
+
+
+def list_alert_rules(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """List all alert rules joined with Chinese item names if available."""
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT r.*, COALESCE(i.name_cn, r.market_hash_name) AS name_cn
+            FROM alert_rules r
+            LEFT JOIN items i ON r.market_hash_name = i.market_hash_name
+            ORDER BY r.id DESC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def create_alert_rule(
+    market_hash_name: str,
+    rule_type: str,
+    platform: str,
+    threshold: float,
+    note: str = "",
+    enabled: bool = True,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Insert a new alert rule and return it."""
+    now = utc_now_iso()
+    with get_conn(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO alert_rules (
+                market_hash_name, rule_type, platform, threshold, enabled, note, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (market_hash_name, rule_type, platform, threshold, 1 if enabled else 0, note, now),
+        )
+        rule_id = cur.lastrowid
+        row = conn.execute(
+            """
+            SELECT r.*, COALESCE(i.name_cn, r.market_hash_name) AS name_cn
+            FROM alert_rules r
+            LEFT JOIN items i ON r.market_hash_name = i.market_hash_name
+            WHERE r.id = ?
+            """,
+            (rule_id,),
+        ).fetchone()
+        return dict(row)
+
+
+def update_alert_rule(
+    rule_id: int,
+    updates: dict[str, Any],
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Update allowed fields of an alert rule."""
+    allowed = {"enabled", "threshold", "platform", "rule_type", "note", "last_triggered_at"}
+    fields = {k: v for k, v in updates.items() if k in allowed}
+    if not fields:
+        return get_alert_rule(rule_id, db_path=db_path)
+    if "enabled" in fields:
+        fields["enabled"] = 1 if fields["enabled"] else 0
+    set_clause = ", ".join(f"{k} = ?" for k in fields)
+    values = list(fields.values()) + [rule_id]
+    with get_conn(db_path) as conn:
+        conn.execute(f"UPDATE alert_rules SET {set_clause} WHERE id = ?", values)
+    return get_alert_rule(rule_id, db_path=db_path)
+
+
+def get_alert_rule(rule_id: int, db_path: str | Path | None = None) -> dict[str, Any] | None:
+    """Fetch a single alert rule by ID."""
+    with get_conn(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT r.*, COALESCE(i.name_cn, r.market_hash_name) AS name_cn
+            FROM alert_rules r
+            LEFT JOIN items i ON r.market_hash_name = i.market_hash_name
+            WHERE r.id = ?
+            """,
+            (rule_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def delete_alert_rule(rule_id: int, db_path: str | Path | None = None) -> bool:
+    """Delete an alert rule by ID."""
+    with get_conn(db_path) as conn:
+        cur = conn.execute("DELETE FROM alert_rules WHERE id = ?", (rule_id,))
+        return cur.rowcount > 0
+
+
+def create_alert_event(
+    rule_id: int | None,
+    market_hash_name: str,
+    title: str,
+    message: str,
+    metric_value: float | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Record a triggered alert event."""
+    now = utc_now_iso()
+    with get_conn(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO alert_events (
+                rule_id, market_hash_name, title, message, metric_value, is_read, created_at
+            ) VALUES (?, ?, ?, ?, ?, 0, ?)
+            """,
+            (rule_id, market_hash_name, title, message, metric_value, now),
+        )
+        row = conn.execute("SELECT * FROM alert_events WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+
+def list_alert_events(limit: int = 100, db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return recent alert events."""
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT e.*, COALESCE(i.name_cn, e.market_hash_name) AS name_cn
+            FROM alert_events e
+            LEFT JOIN items i ON e.market_hash_name = i.market_hash_name
+            ORDER BY e.id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def count_unread_alerts(db_path: str | Path | None = None) -> int:
+    """Count unread alert events."""
+    with get_conn(db_path) as conn:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM alert_events WHERE is_read = 0").fetchone()
+        return int(row["cnt"]) if row else 0
+
+
+def mark_all_alerts_read(db_path: str | Path | None = None) -> int:
+    """Mark all unread alert events as read."""
+    with get_conn(db_path) as conn:
+        cur = conn.execute("UPDATE alert_events SET is_read = 1 WHERE is_read = 0")
+        return cur.rowcount
+
+
+def list_holdings(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """List all holdings ordered by status and bought_at descending."""
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM holdings
+            ORDER BY CASE WHEN status = 'holding' THEN 0 ELSE 1 END, bought_at DESC, id DESC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_holding(holding_id: int, db_path: str | Path | None = None) -> dict[str, Any] | None:
+    """Fetch a single holding record."""
+    with get_conn(db_path) as conn:
+        row = conn.execute("SELECT * FROM holdings WHERE id = ?", (holding_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def create_holding(data: dict[str, Any], db_path: str | Path | None = None) -> dict[str, Any]:
+    """Create a new holding entry."""
+    with get_conn(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO holdings (
+                market_hash_name, name_cn, buy_platform, buy_price, quantity,
+                bought_at, trade_lock_days, status, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'holding', ?)
+            """,
+            (
+                data["market_hash_name"],
+                data["name_cn"],
+                data["buy_platform"],
+                data["buy_price"],
+                data.get("quantity", 1),
+                data.get("bought_at") or utc_now_iso(),
+                data.get("trade_lock_days", 7),
+                data.get("note", ""),
+            ),
+        )
+        row = conn.execute("SELECT * FROM holdings WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+
+def update_holding(
+    holding_id: int,
+    updates: dict[str, Any],
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Update holding fields."""
+    allowed = {
+        "buy_platform",
+        "buy_price",
+        "quantity",
+        "bought_at",
+        "trade_lock_days",
+        "status",
+        "sold_steam_price",
+        "sold_net_proceeds",
+        "sold_at",
+        "note",
+    }
+    fields = {k: v for k, v in updates.items() if k in allowed}
+    if not fields:
+        return get_holding(holding_id, db_path=db_path)
+    set_clause = ", ".join(f"{k} = ?" for k in fields)
+    values = list(fields.values()) + [holding_id]
+    with get_conn(db_path) as conn:
+        conn.execute(f"UPDATE holdings SET {set_clause} WHERE id = ?", values)
+    return get_holding(holding_id, db_path=db_path)
+
+
+def delete_holding(holding_id: int, db_path: str | Path | None = None) -> bool:
+    """Delete a holding by ID."""
+    with get_conn(db_path) as conn:
+        cur = conn.execute("DELETE FROM holdings WHERE id = ?", (holding_id,))
+        return cur.rowcount > 0
+
+
+def list_test_cases(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """List all 7-day recommendation validation test cases."""
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM test_cases
+            ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, id DESC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_test_case(case_id: int, db_path: str | Path | None = None) -> dict[str, Any] | None:
+    """Fetch a single test case by ID."""
+    with get_conn(db_path) as conn:
+        row = conn.execute("SELECT * FROM test_cases WHERE id = ?", (case_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def create_test_case(data: dict[str, Any], db_path: str | Path | None = None) -> dict[str, Any]:
+    """Insert a new 7-day paper-trading test case."""
+    with get_conn(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO test_cases (
+                market_hash_name, name_cn, buy_platform, buy_price, quantity,
+                target_steam_price, target_steam_net, predicted_ratio, predicted_score,
+                predicted_verdict, strategy_goal, hold_days, created_at, settle_at,
+                status, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            """,
+            (
+                data["market_hash_name"],
+                data["name_cn"],
+                data["buy_platform"],
+                data["buy_price"],
+                data.get("quantity", 1),
+                data.get("target_steam_price"),
+                data.get("target_steam_net"),
+                data.get("predicted_ratio"),
+                data.get("predicted_score"),
+                data.get("predicted_verdict", ""),
+                data.get("strategy_goal", "safe"),
+                data.get("hold_days", 7),
+                data["created_at"],
+                data["settle_at"],
+                data.get("note", ""),
+            ),
+        )
+        row = conn.execute("SELECT * FROM test_cases WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+
+def update_test_case(
+    case_id: int,
+    updates: dict[str, Any],
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Update allowed fields on a test case."""
+    allowed = {
+        "status",
+        "actual_steam_sell_price",
+        "actual_steam_net",
+        "actual_ratio",
+        "ratio_drift",
+        "is_success",
+        "settled_at",
+        "settle_source",
+        "note",
+        "settle_at",
+    }
+    fields = {k: v for k, v in updates.items() if k in allowed}
+    if not fields:
+        return get_test_case(case_id, db_path=db_path)
+    set_clause = ", ".join(f"{k} = ?" for k in fields)
+    values = list(fields.values()) + [case_id]
+    with get_conn(db_path) as conn:
+        conn.execute(f"UPDATE test_cases SET {set_clause} WHERE id = ?", values)
+    return get_test_case(case_id, db_path=db_path)
+
+
+def delete_test_case(case_id: int, db_path: str | Path | None = None) -> bool:
+    """Delete a test case by ID."""
+    with get_conn(db_path) as conn:
+        cur = conn.execute("DELETE FROM test_cases WHERE id = ?", (case_id,))
+        return cur.rowcount > 0
