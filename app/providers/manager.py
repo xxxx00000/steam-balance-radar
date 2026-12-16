@@ -103,6 +103,7 @@ def _persist_quotes(quotes: list[MarketItemQuote]) -> int:
                         "eco_price": c.eco_price,
                         "buff_price": c.buff_price,
                         "volume": c.volume,
+                        "source": q.source,
                     }
                 )
         else:
@@ -115,6 +116,7 @@ def _persist_quotes(quotes: list[MarketItemQuote]) -> int:
                     "eco_price": q.eco_sell_price,
                     "buff_price": q.buff_sell_price,
                     "volume": q.steam_volume_24h,
+                    "source": q.source,
                 }
             )
 
@@ -241,6 +243,45 @@ async def enrich_single_item_from_csqaq(market_hash_name: str) -> bool:
     if "csqaq" not in merged.source:
         merged.source = f"{merged.source}+csqaq"
     _persist_quotes([merged])
+    return True
+
+
+async def enrich_item_history_only(market_hash_name: str, days: int = 90) -> bool:
+    """Fast 2-call CSQAQ enrichment fetching multi-month Steam/UUYP candles for already-cached items."""
+    csqaq_token = db.get_setting("csqaq_token", "").strip()
+    mode = db.get_setting("provider_mode", "demo")
+    if not csqaq_token or mode == "demo":
+        return False
+
+    row = db.fetch_item_detail(market_hash_name)
+    if not row:
+        return False
+
+    provider = CSQAQProvider(csqaq_token)
+    good_id = row.get("csqaq_good_id")
+    if not good_id:
+        good_id = await provider.resolve_good_id(market_hash_name, row.get("name_cn", ""))
+    if not good_id:
+        return False
+
+    points = await provider.fetch_history_multi(int(good_id), days=days)
+    if len(points) < 10:
+        return False
+
+    candles_rows = [
+        {
+            "market_hash_name": market_hash_name,
+            "candle_date": p.candle_date,
+            "steam_price": p.steam_price,
+            "uuyp_price": p.uuyp_price,
+            "eco_price": p.eco_price,
+            "buff_price": p.buff_price,
+            "volume": p.volume,
+            "source": "csqaq",
+        }
+        for p in points
+    ]
+    db.upsert_candles(candles_rows)
     return True
 
 
@@ -401,9 +442,9 @@ async def sync_market_data(
         else:
             quotes = await DemoProvider(jitter=jitter).fetch_quotes()
 
-        count = _persist_quotes(quotes)
-        if mode != "demo" and count > 0:
+        if mode != "demo" and quotes:
             db.clear_demo_market_data()
+        count = _persist_quotes(quotes)
         cached_total = db.count_items()
 
         if used_rolling_csqaq:

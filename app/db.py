@@ -119,6 +119,7 @@ def init_db(db_path: str | Path | None = None) -> None:
                 eco_price REAL,
                 buff_price REAL,
                 volume INTEGER,
+                source TEXT DEFAULT '',
                 UNIQUE(market_hash_name, candle_date)
             );
 
@@ -227,6 +228,13 @@ def init_db(db_path: str | Path | None = None) -> None:
                 "change_30d_hint": "REAL",
             },
         )
+        _ensure_columns(
+            conn,
+            "history_candles",
+            {
+                "source": "TEXT",
+            },
+        )
 
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(
@@ -275,7 +283,7 @@ def count_items(db_path: str | Path | None = None) -> int:
 
 
 def clear_demo_market_data(db_path: str | Path | None = None) -> None:
-    """Remove leftover demo snapshots and demo-only eco prices when switching to live APIs."""
+    """Remove leftover demo snapshots, synthetic demo candles, and corrupted demo fields when using live APIs."""
     with get_conn(db_path) as conn:
         demo_names = [
             r["market_hash_name"]
@@ -285,9 +293,36 @@ def clear_demo_market_data(db_path: str | Path | None = None) -> None:
             placeholders = ",".join("?" for _ in demo_names)
             conn.execute(f"DELETE FROM history_candles WHERE market_hash_name IN ({placeholders})", demo_names)
             conn.execute(f"DELETE FROM price_snapshots WHERE market_hash_name IN ({placeholders})", demo_names)
-        # Clear any stale demo eco_sell_price / eco_price from rows now updated by live sources
+
+        # Purge synthetic demo candles (including legacy rows where eco_price was previously nulled out)
+        conn.execute(
+            """
+            DELETE FROM history_candles
+            WHERE source = 'demo'
+               OR eco_price IS NOT NULL
+               OR (buff_price IS NOT NULL AND candle_date < date('now') AND COALESCE(source, '') = '')
+            """
+        )
+        # Clear any stale demo eco prices and impossible inverted steam_buy_price > steam_sell_price
         conn.execute("UPDATE price_snapshots SET eco_sell_price = NULL, eco_sell_num = NULL WHERE source != 'demo'")
-        conn.execute("UPDATE history_candles SET eco_price = NULL")
+        conn.execute(
+            """
+            UPDATE price_snapshots
+            SET steam_buy_price = NULL
+            WHERE steam_buy_price IS NOT NULL
+              AND steam_sell_price IS NOT NULL
+              AND steam_buy_price > steam_sell_price
+            """
+        )
+        conn.execute(
+            """
+            DELETE FROM items
+            WHERE market_hash_name NOT IN (SELECT market_hash_name FROM price_snapshots)
+              AND market_hash_name NOT IN (SELECT market_hash_name FROM holdings)
+              AND market_hash_name NOT IN (SELECT market_hash_name FROM alert_rules)
+              AND market_hash_name NOT IN (SELECT market_hash_name FROM test_cases)
+            """
+        )
 
 
 def upsert_items_and_snapshots(
@@ -373,22 +408,24 @@ def upsert_candles(candles_data: list[dict[str, Any]], db_path: str | Path | Non
     """Batch upsert daily history candles."""
     if not candles_data:
         return
+    normalized = [{**c, "source": str(c.get("source") or "")} for c in candles_data]
     with get_conn(db_path) as conn:
         conn.executemany(
             """
             INSERT INTO history_candles (
-                market_hash_name, candle_date, steam_price, uuyp_price, eco_price, buff_price, volume
+                market_hash_name, candle_date, steam_price, uuyp_price, eco_price, buff_price, volume, source
             ) VALUES (
-                :market_hash_name, :candle_date, :steam_price, :uuyp_price, :eco_price, :buff_price, :volume
+                :market_hash_name, :candle_date, :steam_price, :uuyp_price, :eco_price, :buff_price, :volume, :source
             )
             ON CONFLICT(market_hash_name, candle_date) DO UPDATE SET
                 steam_price = COALESCE(excluded.steam_price, history_candles.steam_price),
                 uuyp_price = COALESCE(excluded.uuyp_price, history_candles.uuyp_price),
                 eco_price = COALESCE(excluded.eco_price, history_candles.eco_price),
                 buff_price = COALESCE(excluded.buff_price, history_candles.buff_price),
-                volume = COALESCE(excluded.volume, history_candles.volume)
+                volume = COALESCE(excluded.volume, history_candles.volume),
+                source = COALESCE(NULLIF(excluded.source, ''), history_candles.source)
             """,
-            candles_data,
+            normalized,
         )
 
 

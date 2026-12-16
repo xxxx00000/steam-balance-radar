@@ -121,17 +121,35 @@ def _estimate_conservative_7d_sell(
     steam_sell: float | None,
     steam_buy: float | None,
     ma_30d: float | None,
+    median_14d: float | None,
+    cv_14d: float,
+    slope_pct_per_day: float,
     has_history: bool,
     spread_pct: float | None,
 ) -> float | None:
-    """Anchor 7-day target sell price conservatively to avoid over-optimistic drift."""
+    """Anchor 7-day target sell price conservatively using undercut, median/MA, volatility, trend, and spread."""
     if not steam_sell or steam_sell <= 0:
         return None
-    est = steam_sell
-    if has_history and ma_30d and ma_30d > 0 and steam_sell > ma_30d * 1.03:
-        est = min(est, round(steam_sell * 0.6 + ma_30d * 0.4, 2))
-    if spread_pct is not None and spread_pct > 10.0 and steam_buy and steam_buy > 0:
-        est = min(est, max(steam_buy, round(steam_sell * 0.96, 2)))
+    est = steam_sell * 0.98
+
+    anchors = [v for v in (ma_30d, median_14d) if v and v > 0]
+    if has_history and anchors:
+        anchor = min(anchors)
+        if steam_sell > anchor * 1.02:
+            est = min(est, (steam_sell * 0.50 + anchor * 0.50) * 0.99)
+
+    if has_history and cv_14d > 0.02:
+        vol_haircut = min(0.05, (cv_14d - 0.02) * 0.60)
+        est *= max(0.94, 1.0 - vol_haircut)
+
+    if has_history and slope_pct_per_day < -0.20:
+        trend_haircut = min(0.04, abs(slope_pct_per_day) * 0.025)
+        est *= max(0.95, 1.0 - trend_haircut)
+
+    if spread_pct is not None and spread_pct > 24.0 and steam_buy and steam_buy > 0:
+        spread_haircut = min(0.04, (spread_pct - 24.0) * 0.002)
+        est *= 1.0 - spread_haircut
+
     return round(est, 2)
 
 
@@ -156,10 +174,10 @@ def score_item(
     uuyp_num = int(snapshot.get("uuyp_sell_num") or 0)
     buff_num = int(snapshot.get("buff_sell_num") or 0)
     c5_num = int(snapshot.get("c5_sell_num") or 0)
-    effective_liquidity = (
-        raw_steam_vol
-        if raw_steam_vol > 0
-        else max(steam_buy_num, min(350, (uuyp_num + buff_num + c5_num) // 10))
+    effective_liquidity = max(
+        raw_steam_vol,
+        steam_buy_num,
+        min(350, (uuyp_num + buff_num + c5_num) // 10),
     )
 
     steam_net_sell = calc_steam_net_proceeds(steam_sell)["net_proceeds"] if steam_sell else None
@@ -186,11 +204,13 @@ def score_item(
         steam_series = [steam_sell]
 
     has_history = len(steam_series) >= 5
+    has_short_history = len(steam_series) >= 3
     cv_30d = calc_cv(steam_series[-30:])
     cv_14d = calc_cv(steam_series[-14:])
     slope_pct_per_day, r_squared = linear_regression_stats(steam_series[-30:])
 
     ma_30d = round(statistics.mean(steam_series[-30:]), 2) if steam_series else steam_sell
+    median_14d = round(statistics.median(steam_series[-14:]), 2) if steam_series else steam_sell
     latest_price = steam_sell or (steam_series[-1] if steam_series else 0.0)
 
     price_percentile_30d = 50.0
@@ -221,6 +241,9 @@ def score_item(
         steam_sell=steam_sell,
         steam_buy=steam_buy,
         ma_30d=ma_30d,
+        median_14d=median_14d,
+        cv_14d=cv_14d,
+        slope_pct_per_day=slope_pct_per_day,
         has_history=has_history,
         spread_pct=spread_pct,
     )
@@ -287,21 +310,36 @@ def score_item(
     positive_tags: list[str] = []
 
     is_ultra_cheap = bool(steam_sell and steam_sell < 3.0)
-    vol_cv_limit = 0.14 if is_ultra_cheap else 0.075
-    if has_history and (cv_14d > vol_cv_limit or cv_30d > (vol_cv_limit + 0.02)):
+    vol_cv_limit = 0.14 if is_ultra_cheap else 0.095
+    if has_short_history and (cv_14d > vol_cv_limit or cv_30d > (vol_cv_limit + 0.02)):
         risk_tags.append("高波动风险")
     elif has_history and cv_14d <= 0.03 and cv_30d <= 0.035:
         positive_tags.append("低波稳健")
 
-    if (has_history and slope_pct_per_day < -0.45 and r_squared >= 0.35) or (not has_history and change_7d_pct < -10.0):
+    if (len(steam_series) >= 2 and abs(change_1d_pct) >= 8.0) or (
+        has_short_history and change_1d_pct >= 6.0 and price_percentile_30d >= 85.0
+    ):
+        risk_tags.append("单日异动风险")
+
+    if (
+        has_history
+        and (
+            (slope_pct_per_day <= -0.45 and r_squared >= 0.15)
+            or (slope_pct_per_day <= -0.35 and r_squared >= 0.35)
+        )
+    ) or (not has_history and change_7d_pct < -10.0):
         risk_tags.append("持续阴跌")
+
+    is_souvenir = market_hash_name.startswith("Souvenir ") or "纪念品" in name_cn
+    if is_souvenir:
+        risk_tags.append("纪念品冷门风险")
 
     if has_history and (price_percentile_30d >= 85.0 or z_score_30d >= 1.5):
         risk_tags.append("高位偏贵")
     elif has_history and price_percentile_30d <= 35.0 and slope_pct_per_day >= -0.35:
         positive_tags.append("历史低位")
 
-    if spread_pct is not None and spread_pct > 18.0:
+    if spread_pct is not None and spread_pct > 24.0:
         risk_tags.append("买卖价差大")
 
     if effective_liquidity < 25:
@@ -312,7 +350,12 @@ def score_item(
     if ratio_buy is not None and ratio_buy <= 0.78:
         positive_tags.append("秒出友好")
 
-    if len(risk_tags) >= 2 or "持续阴跌" in risk_tags or "高波动风险" in risk_tags:
+    is_extreme_spread = bool(spread_pct is not None and spread_pct > 35.0)
+    if (
+        len(risk_tags) >= 2
+        or is_extreme_spread
+        or any(t in risk_tags for t in ("持续阴跌", "高波动风险", "单日异动风险", "高位偏贵", "纪念品冷门风险"))
+    ):
         risk_level = "high"
     elif len(risk_tags) == 1:
         risk_level = "medium"
@@ -493,7 +536,7 @@ def build_smart_picks(
         and it.get("steam_net_sell")
         and it.get("ratio_sell") is not None
         and 0.42 <= float(it["ratio_sell"]) <= max_ratio
-        and (goal == "cheap" or it.get("risk_level") != "high")
+        and (goal == "cheap" or (it.get("risk_level") != "high" and float(it.get("predicted_ratio_7d") or it["ratio_sell"]) <= max_ratio))
     ]
 
     def _sort_rank(it: dict[str, Any]) -> tuple[int, int, float]:

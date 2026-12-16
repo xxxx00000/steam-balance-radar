@@ -944,9 +944,55 @@ async function runHistoricalBacktestUI() {
     `;
 
     const samples = res.samples || [];
+    const vCard = $("btValidationCard");
+    if (vCard && res.validation) {
+      const val = res.validation || {};
+      const ins = val.in_sample || {};
+      const oos = val.out_of_sample || {};
+      const ga = val.group_a || {};
+      const gb = val.group_b || {};
+      const fb = res.failure_breakdown || {};
+      const fbEntries = Object.entries(fb);
+      const fbText = fbEntries.length
+        ? fbEntries.map(([k, cnt]) => `${escapeHtml(k)} (${cnt}笔)`).join(" · ")
+        : "推荐组无未达标交易";
+      const statusBadge =
+        val.overfit_status === "low"
+          ? '<span class="badge badge-good">泛化稳健 (无明显过拟合)</span>'
+          : val.overfit_status === "high"
+          ? '<span class="badge badge-risk">过拟合风险偏高</span>'
+          : '<span class="badge badge-warn">样本/波动提示</span>';
+
+      vCard.className = `notice ${val.overfit_status === "low" ? "ok" : (val.overfit_status === "high" ? "err" : "")}`;
+      vCard.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <strong>防过拟合样本外校验 &amp; 未达标原因归因</strong>
+          ${statusBadge}
+        </div>
+        <div class="small tabular" style="display:flex;flex-direction:column;gap:4px;">
+          <div>
+            <strong>时间前向切分 (Walk-Forward${val.split_date ? ` · 分界 ${escapeHtml(val.split_date)}` : ""})：</strong>
+            前期样本内 <strong>${ins.success_rate_pct ?? "--"}%</strong> (${ins.count || 0}笔${val.in_sample_alpha_pct != null ? `, 超额 ${val.in_sample_alpha_pct >= 0 ? "+" : ""}${val.in_sample_alpha_pct}%` : ""}, MAE ${ins.mae_sell_price_pct ?? "--"}%)
+            vs 近期样本外(OOS) <strong>${oos.success_rate_pct ?? "--"}%</strong> (${oos.count || 0}笔${val.out_of_sample_alpha_pct != null ? `, 超额 ${val.out_of_sample_alpha_pct >= 0 ? "+" : ""}${val.out_of_sample_alpha_pct}%` : ""}, MAE ${oos.mae_sell_price_pct ?? "--"}%)
+          </div>
+          <div>
+            <strong>跨饰品 A/B 盲测：</strong>
+            A 组 <strong>${ga.success_rate_pct ?? "--"}%</strong> (${ga.count || 0}笔)
+            vs B 组 <strong>${gb.success_rate_pct ?? "--"}%</strong> (${gb.count || 0}笔)
+            ${val.ab_win_gap_pct != null ? `· 组间差 ${val.ab_win_gap_pct}%` : ""}
+            · 评估：${escapeHtml(val.overfit_summary || "")}
+          </div>
+          <div>
+            <strong>推荐组未达标主因分布：</strong>${fbText}
+          </div>
+        </div>
+      `;
+      vCard.classList.remove("hidden");
+    }
+
     const body = $("btSamplesBody");
     if (!samples.length) {
-      body.innerHTML = `<tr><td colspan="8" class="empty-cell">历史 K 线不足 11 天，请先点击「扩充真实历史样本」拉取曲线后重试</td></tr>`;
+      body.innerHTML = `<tr><td colspan="8" class="empty-cell">历史 K 线不足 15 天，请先点击「分层扩充历史库 (+20件)」拉取曲线后重试</td></tr>`;
       return;
     }
     body.innerHTML = samples
@@ -954,6 +1000,9 @@ async function runHistoricalBacktestUI() {
         const errVal = s.sell_price_error_pct;
         const errCls = errVal != null && errVal < -5 ? "text-danger" : "text-success";
         const errStr = errVal != null ? `${errVal >= 0 ? "+" : ""}${errVal}%` : "--";
+        const resultHtml = s.is_success
+          ? '<span class="badge badge-good">成功</span>'
+          : `<span class="badge badge-risk">${escapeHtml(s.failure_reason || "未达标")}</span>`;
         return `
           <tr>
             <td>${escapeHtml(s.name_cn)}</td>
@@ -963,7 +1012,7 @@ async function runHistoricalBacktestUI() {
             <td class="tabular">${Number(s.predicted_ratio).toFixed(4)} → <strong class="${ratioClass(s.actual_ratio)}">${s.actual_zhe}折</strong></td>
             <td class="tabular ${errCls}">${errStr}</td>
             <td><span class="tabular">${Number(s.total_score).toFixed(0)}分</span> · ${s.is_recommended ? '<span class="badge badge-good">推荐组</span>' : '<span class="badge badge-warn">非推荐</span>'}</td>
-            <td><span class="badge ${s.is_success ? "badge-good" : "badge-risk"}">${s.is_success ? "成功" : "未达标"}</span></td>
+            <td>${resultHtml}</td>
           </tr>
         `;
       })
@@ -1466,11 +1515,11 @@ function wireEvents() {
   $("btnEnrichHistory").addEventListener("click", async () => {
     const btn = $("btnEnrichHistory");
     btn.disabled = true;
-    btn.textContent = "拉取中(约15秒)...";
+    btn.textContent = "分层拉取中(约45秒)...";
     try {
       const res = await apiFetch("/api/backtest/enrich-history", {
         method: "POST",
-        body: JSON.stringify({ limit: 8 }),
+        body: JSON.stringify({ limit: 20 }),
       });
       showToast(res.message || "历史样本已扩充");
       await runHistoricalBacktestUI();
@@ -1478,7 +1527,7 @@ function wireEvents() {
       showToast(err.message);
     } finally {
       btn.disabled = false;
-      btn.textContent = "扩充真实历史样本";
+      btn.textContent = "分层扩充历史库 (+20件)";
     }
   });
 

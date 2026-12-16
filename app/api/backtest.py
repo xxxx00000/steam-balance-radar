@@ -55,7 +55,7 @@ class HistoricalBacktestRequest(BaseModel):
 
 
 class EnrichHistoryRequest(BaseModel):
-    limit: int = Field(8, ge=1, le=20)
+    limit: int = Field(20, ge=1, le=50)
 
 
 @router.get("/cases")

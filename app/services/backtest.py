@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
+import hashlib
 import statistics
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app import db
-from app.providers.manager import enrich_single_item_from_csqaq
+from app.providers.manager import enrich_item_history_only
 from app.providers.steam_market import fetch_price_overview
 from app.services.scoring import GOAL_TO_STRATEGY, build_smart_picks, score_item
 from app.services.steam_fee import calc_knife_ratio, calc_steam_net_proceeds
@@ -398,7 +400,7 @@ def run_historical_backtest(
     """Run rolling point-in-time T -> T+hold_days backtest testing <= max_success_ratio & sell-price drift."""
     strategy = GOAL_TO_STRATEGY.get(goal, "balanced")
     rows = db.fetch_all_items_with_snapshots()
-    candles_map = db.fetch_candles_grouped(days=60)
+    candles_map = db.fetch_candles_grouped(days=120)
 
     all_trades: list[dict[str, Any]] = []
     items_tested = 0
@@ -406,13 +408,43 @@ def run_historical_backtest(
     for row in rows:
         name = row["market_hash_name"]
         candles = candles_map.get(name, [])
-        if len(candles) < hold_days + 4:
+        steam_candles = [
+            c for c in candles
+            if c.get("steam_price") is not None and float(c["steam_price"]) > 0
+        ]
+        if len(steam_candles) < hold_days + 6:
             continue
 
+        steam_by_date: dict[date, dict[str, Any]] = {}
+        for c in steam_candles:
+            try:
+                steam_by_date[date.fromisoformat(str(c["candle_date"]))] = c
+            except ValueError:
+                continue
+
+        cur_sell = row.get("steam_sell_price")
+        cur_buy = row.get("steam_buy_price")
+        if cur_sell and cur_buy and 0 < float(cur_buy) <= float(cur_sell):
+            obs_buy_ratio = max(0.45, min(0.99, float(cur_buy) / float(cur_sell)))
+        else:
+            obs_buy_ratio = 0.90
+
         item_had_trade = False
-        for t in range(3, len(candles) - hold_days):
-            entry = candles[t]
-            exit_c = candles[t + hold_days]
+        for idx in range(6, len(steam_candles)):
+            entry = steam_candles[idx]
+            try:
+                d_entry = date.fromisoformat(str(entry["candle_date"]))
+            except ValueError:
+                continue
+
+            exit_c = None
+            for delta in (0, 1, 2):
+                cand_exit = steam_by_date.get(d_entry + timedelta(days=hold_days + delta))
+                if cand_exit is not None:
+                    exit_c = cand_exit
+                    break
+            if exit_c is None:
+                continue
 
             entry_steam = entry.get("steam_price")
             exit_steam = exit_c.get("steam_price")
@@ -426,7 +458,7 @@ def run_historical_backtest(
             }
             valid_plats = {k: float(v) for k, v in plat_candidates.items() if v is not None and float(v) > 0}
             if not valid_plats:
-                valid_plats = {"uuyp": round(float(entry_steam) * 0.65, 2)}
+                continue
 
             best_plat = min(valid_plats, key=lambda k: valid_plats[k])
             buy_price = valid_plats[best_plat]
@@ -434,14 +466,14 @@ def run_historical_backtest(
             pit_snapshot = {
                 **row,
                 "steam_sell_price": float(entry_steam),
-                "steam_buy_price": round(float(entry_steam) * 0.94, 2),
+                "steam_buy_price": round(float(entry_steam) * obs_buy_ratio, 2),
                 "steam_volume_24h": entry.get("volume") or row.get("steam_volume_24h") or 120,
                 "uuyp_sell_price": plat_candidates["uuyp"] if plat_candidates["uuyp"] else buy_price,
                 "eco_sell_price": plat_candidates["eco"],
                 "buff_sell_price": plat_candidates["buff"],
                 "c5_sell_price": None,
             }
-            scored = score_item(row, pit_snapshot, candles[: t + 1], strategy=strategy, platform_filter="best")
+            scored = score_item(row, pit_snapshot, steam_candles[: idx + 1], strategy=strategy, platform_filter="best")
             pred_steam = scored.get("predicted_steam_sell_7d") or scored.get("steam_sell_price")
             pred_ratio = scored.get("predicted_ratio_7d") or scored.get("ratio_sell")
             if pred_ratio is None:
@@ -459,11 +491,27 @@ def run_historical_backtest(
             if outcome["actual_ratio"] is None:
                 continue
 
+            if outcome["is_success"]:
+                failure_reason = ""
+            elif outcome["sell_price_error_pct"] is not None and outcome["sell_price_error_pct"] < -max_price_drop_pct:
+                failure_reason = "7日价格跌幅超5%"
+            elif outcome["actual_ratio"] > max_success_ratio and (
+                outcome["ratio_drift"] is None or outcome["ratio_drift"] <= max_drift
+            ):
+                failure_reason = "贴边买入微跌破0.75"
+            elif outcome["ratio_drift"] is not None and outcome["ratio_drift"] > max_drift:
+                failure_reason = "实际滑点超+0.03"
+            else:
+                failure_reason = "折扣超标"
+
             item_had_trade = True
+            score_floor = 62.0 if goal == "cheap" else 68.0
             is_recommended = (
-                scored["risk_level"] != "high"
-                and float(scored["ratio_sell"] or 9.0) <= max_success_ratio
-                and scored["total_score"] >= 65.0
+                buy_price >= 5.0
+                and scored["risk_level"] != "high"
+                and float(scored.get("ratio_sell") or 9.0) <= max_success_ratio
+                and (goal == "cheap" or float(pred_ratio) <= max_success_ratio)
+                and scored["total_score"] >= score_floor
             )
             all_trades.append(
                 {
@@ -487,6 +535,7 @@ def run_historical_backtest(
                     "risk_level": scored["risk_level"],
                     "is_recommended": is_recommended,
                     "is_success": outcome["is_success"],
+                    "failure_reason": failure_reason,
                 }
             )
         if item_had_trade:
@@ -498,6 +547,120 @@ def run_historical_backtest(
     rec_summary = _summarize_cohort(rec_trades)
     base_summary = _summarize_cohort(all_trades)
     risk_summary = _summarize_cohort(high_risk_trades)
+
+    failure_counts: dict[str, int] = defaultdict(int)
+    for tr in rec_trades:
+        if not tr["is_success"] and tr["failure_reason"]:
+            failure_counts[tr["failure_reason"]] += 1
+    failure_breakdown = dict(sorted(failure_counts.items(), key=lambda kv: kv[1], reverse=True))
+
+    # Anti-overfitting Walk-Forward + Cross-Item A/B Holdout validation
+    unique_dates = sorted({tr["entry_date"] for tr in all_trades})
+    split_date = unique_dates[len(unique_dates) // 2] if len(unique_dates) >= 2 else None
+    if split_date:
+        in_sample = _summarize_cohort([tr for tr in rec_trades if tr["entry_date"] < split_date])
+        out_of_sample = _summarize_cohort([tr for tr in rec_trades if tr["entry_date"] >= split_date])
+        base_in = _summarize_cohort([tr for tr in all_trades if tr["entry_date"] < split_date])
+        base_out = _summarize_cohort([tr for tr in all_trades if tr["entry_date"] >= split_date])
+    else:
+        in_sample = _summarize_cohort([])
+        out_of_sample = _summarize_cohort([])
+        base_in = _summarize_cohort([])
+        base_out = _summarize_cohort([])
+
+    in_sample_alpha: float | None = None
+    if in_sample["success_rate_pct"] is not None and base_in["success_rate_pct"] is not None:
+        in_sample_alpha = round(in_sample["success_rate_pct"] - base_in["success_rate_pct"], 1)
+    out_of_sample_alpha: float | None = None
+    if out_of_sample["success_rate_pct"] is not None and base_out["success_rate_pct"] is not None:
+        out_of_sample_alpha = round(out_of_sample["success_rate_pct"] - base_out["success_rate_pct"], 1)
+
+    temporal_oos_diff: float | None = None
+    if in_sample["success_rate_pct"] is not None and out_of_sample["success_rate_pct"] is not None:
+        temporal_oos_diff = round(out_of_sample["success_rate_pct"] - in_sample["success_rate_pct"], 1)
+
+    group_a = _summarize_cohort(
+        [tr for tr in rec_trades if hashlib.md5(tr["market_hash_name"].encode("utf-8")).digest()[0] % 2 == 0]
+    )
+    group_b = _summarize_cohort(
+        [tr for tr in rec_trades if hashlib.md5(tr["market_hash_name"].encode("utf-8")).digest()[0] % 2 == 1]
+    )
+    ab_win_gap: float | None = None
+    if group_a["success_rate_pct"] is not None and group_b["success_rate_pct"] is not None:
+        ab_win_gap = round(abs(group_a["success_rate_pct"] - group_b["success_rate_pct"]), 1)
+
+    overfit_warnings: list[str] = []
+    if (
+        items_tested < 40
+        or rec_summary["count"] < 40
+        or in_sample["count"] < 10
+        or out_of_sample["count"] < 10
+        or group_a["count"] < 10
+        or group_b["count"] < 10
+    ):
+        overfit_warnings.append("部分验证切片样本量偏小 (<10笔或总数<40)，建议分层扩充历史案例库")
+    if (
+        in_sample["count"] >= 10
+        and out_of_sample["count"] >= 10
+        and temporal_oos_diff is not None
+        and temporal_oos_diff < -10.0
+    ):
+        if out_of_sample_alpha is not None and out_of_sample_alpha >= 15.0:
+            overfit_warnings.append("近期受大盘走弱影响绝对胜率小幅回落（样本外仍保持显著正超额）")
+        else:
+            overfit_warnings.append("近期样本外胜率较前期下降明显")
+    if (
+        group_a["count"] >= 10
+        and group_b["count"] >= 10
+        and ab_win_gap is not None
+        and ab_win_gap > 10.0
+    ):
+        overfit_warnings.append("A/B 跨饰品分组胜率差距较大")
+
+    temporal_overfit = bool(
+        in_sample["count"] >= 10
+        and out_of_sample["count"] >= 10
+        and temporal_oos_diff is not None
+        and temporal_oos_diff < -15.0
+        and (
+            out_of_sample_alpha is None
+            or out_of_sample_alpha < 12.0
+            or (in_sample_alpha is not None and out_of_sample_alpha < in_sample_alpha * 0.45)
+        )
+    )
+    ab_overfit = bool(
+        group_a["count"] >= 10
+        and group_b["count"] >= 10
+        and ab_win_gap is not None
+        and ab_win_gap > 15.0
+    )
+
+    if temporal_overfit or ab_overfit:
+        overfit_status = "high"
+    elif overfit_warnings:
+        overfit_status = "medium"
+    else:
+        overfit_status = "low"
+
+    overfit_summary = (
+        "；".join(overfit_warnings)
+        if overfit_warnings
+        else "时间前后段超额收益与跨饰品 A/B 盲测胜率表现一致，未见明显过拟合"
+    )
+    validation = {
+        "split_date": split_date,
+        "in_sample": in_sample,
+        "out_of_sample": out_of_sample,
+        "in_sample_alpha_pct": in_sample_alpha,
+        "out_of_sample_alpha_pct": out_of_sample_alpha,
+        "temporal_oos_diff_pct": temporal_oos_diff,
+        "group_a": group_a,
+        "group_b": group_b,
+        "ab_win_gap_pct": ab_win_gap,
+        "overfit_status": overfit_status,
+        "overfit_warnings": overfit_warnings,
+        "overfit_summary": overfit_summary,
+    }
 
     alpha_lift = None
     if rec_summary["success_rate_pct"] is not None and base_summary["success_rate_pct"] is not None:
@@ -535,46 +698,114 @@ def run_historical_backtest(
         "baseline_cohort": base_summary,
         "high_risk_cohort": risk_summary,
         "alpha_success_lift": alpha_lift,
+        "failure_breakdown": failure_breakdown,
+        "validation": validation,
         "feasibility_verdict": verdict,
         "samples": samples,
     }
 
 
-async def enrich_history_for_backtest(limit: int = 8) -> dict[str, Any]:
-    """Fetch 30-day CSQAQ historical curves for more items missing history so backtest coverage widens."""
+async def enrich_history_for_backtest(limit: int = 20) -> dict[str, Any]:
+    """Fetch 90-day CSQAQ curves using stratified unbiased sampling across price/ratio/category buckets."""
     csqaq_token = db.get_setting("csqaq_token", "").strip()
     if not csqaq_token:
         return {"ok": False, "enriched_count": 0, "message": "未配置 CSQAQ ApiToken"}
 
     rows = db.fetch_all_items_with_snapshots()
-    candles_map = db.fetch_candles_grouped(days=30)
+    candles_map = db.fetch_candles_grouped(days=120)
 
-    # Prioritize lower-ratio items that don't yet have >= 11 days of candles
-    candidates: list[tuple[float, str]] = []
+    buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         name = r["market_hash_name"]
-        if len(candles_map.get(name, [])) >= 11:
+        steam_cnt = sum(1 for c in candles_map.get(name, []) if c.get("steam_price"))
+        if steam_cnt >= 45:
             continue
-        buys = [p for p in (r.get("uuyp_sell_price"), r.get("buff_sell_price"), r.get("c5_sell_price")) if p and p > 0]
-        if not buys or not r.get("steam_sell_price"):
+        if not r.get("csqaq_good_id") or not r.get("steam_sell_price") or float(r["steam_sell_price"]) < 5.0:
             continue
-        ratio = calc_knife_ratio(min(buys), r["steam_sell_price"])
-        if ratio is None or ratio < 0.40 or ratio > 0.92:
+        supply = max(int(r.get("uuyp_sell_num") or 0), int(r.get("buff_sell_num") or 0))
+        if supply < 15:
             continue
-        candidates.append((ratio, name))
+        buys = [float(p) for p in (r.get("uuyp_sell_price"), r.get("buff_sell_price")) if p and float(p) > 0]
+        if not buys:
+            continue
+        best_buy = min(buys)
+        if best_buy < 5.0 or best_buy > 1500.0:
+            continue
+        ratio = calc_knife_ratio(best_buy, r["steam_sell_price"])
+        if ratio is None or ratio < 0.45 or ratio > 0.86:
+            continue
 
-    candidates.sort(key=lambda x: x[0])
+        price_tier = (
+            "5-30"
+            if best_buy < 30.0
+            else ("30-100" if best_buy < 100.0 else ("100-300" if best_buy < 300.0 else "300+"))
+        )
+        ratio_tier = "actionable<=0.75" if ratio <= 0.75 else "control<=0.86"
+        buckets[(price_tier, ratio_tier)].append(
+            {
+                "name": name,
+                "category": r.get("category") or "其他饰品",
+                "vol": int(r.get("steam_volume_24h") or r.get("steam_buy_num") or 0),
+            }
+        )
+
+    # Spread each bucket by category so no single weapon family dominates
+    ordered_buckets: dict[tuple[str, str], list[str]] = {}
+    for b_key, cands in buckets.items():
+        by_cat: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for c in sorted(cands, key=lambda x: x["vol"], reverse=True):
+            by_cat[c["category"]].append(c)
+        spread_names: list[str] = []
+        cat_keys = sorted(by_cat.keys())
+        while cat_keys:
+            next_cats = []
+            for ck in cat_keys:
+                if by_cat[ck]:
+                    spread_names.append(by_cat[ck].pop(0)["name"])
+                if by_cat[ck]:
+                    next_cats.append(ck)
+            cat_keys = next_cats
+        ordered_buckets[b_key] = spread_names
+
+    selected: list[str] = []
+    covered_buckets: set[tuple[str, str]] = set()
+    bucket_keys = sorted(ordered_buckets.keys())
+    while len(selected) < limit and bucket_keys:
+        next_keys = []
+        for bk in bucket_keys:
+            if len(selected) >= limit:
+                break
+            if ordered_buckets[bk]:
+                selected.append(ordered_buckets[bk].pop(0))
+                covered_buckets.add(bk)
+            if ordered_buckets[bk]:
+                next_keys.append(bk)
+        bucket_keys = next_keys
+
     enriched = 0
-    for _, name in candidates[:limit]:
+    for name in selected:
         try:
-            ok = await enrich_single_item_from_csqaq(name)
+            ok = await enrich_item_history_only(name, days=90)
             if ok:
                 enriched += 1
         except Exception:
             continue
 
+    updated_candles = db.fetch_candles_grouped(days=120)
+    total_history_items = sum(
+        1 for cs in updated_candles.values() if sum(1 for c in cs if c.get("steam_price")) >= 15
+    )
+    deep_history_items = sum(
+        1 for cs in updated_candles.values() if sum(1 for c in cs if c.get("steam_price")) >= 45
+    )
     return {
         "ok": True,
         "enriched_count": enriched,
-        "message": f"已新拉取 {enriched} 件饰品的 30 日真实历史走势，可立即运行回测检验",
+        "total_history_items": total_history_items,
+        "deep_history_items": deep_history_items,
+        "buckets_covered": len(covered_buckets),
+        "message": (
+            f"已按价格/品类/折扣分层新拉取 {enriched} 件真实 90 日曲线"
+            f"（累计 ≥15天 {total_history_items} 件 · 深度 ≥45天 {deep_history_items} 件）"
+        ),
     }

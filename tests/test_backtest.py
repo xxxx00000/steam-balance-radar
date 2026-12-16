@@ -11,6 +11,7 @@ from app import db
 from app.main import app
 from app.services import autostart
 from app.services.backtest import evaluate_case_outcome
+from app.services.scoring import score_item
 
 
 @pytest.fixture()
@@ -121,6 +122,120 @@ def test_historical_rolling_backtest(client: TestClient):
     assert data["recommended_cohort"]["low_slippage_rate_pct"] is not None
     assert len(data["samples"]) > 0
     assert "算法推荐组" in data["feasibility_verdict"]
+    assert "failure_breakdown" in data
+    val = data["validation"]
+    assert "in_sample" in val and "out_of_sample" in val
+    assert "group_a" in val and "group_b" in val
+    assert val["overfit_status"] in ("low", "medium", "high")
+    assert val["in_sample"]["count"] > 0 and val["out_of_sample"]["count"] > 0
+
+
+def test_clear_demo_market_data_purges_demo_candles_and_inverted_spread(tmp_path):
+    db_file = tmp_path / "cleanup_demo.db"
+    db.init_db(db_file)
+
+    now = db.utc_now_iso()
+    db.upsert_items_and_snapshots(
+        [
+            {
+                "market_hash_name": "Live Item",
+                "name_cn": "真实饰品",
+                "category": "步枪",
+                "rarity": "保密",
+                "csqaq_good_id": 100,
+                "uuyp_id": None,
+                "buff_id": None,
+                "c5_id": None,
+                "image_url": None,
+                "updated_at": now,
+            }
+        ],
+        [
+            {
+                "market_hash_name": "Live Item",
+                "steam_sell_price": 30.0,
+                "steam_buy_price": 60.0,  # inverted stale demo buy price > sell price
+                "steam_volume_24h": 100,
+                "steam_buy_num": 50,
+                "uuyp_sell_price": 20.0,
+                "uuyp_buy_price": None,
+                "uuyp_sell_num": 10,
+                "eco_sell_price": 19.0,
+                "eco_sell_num": 5,
+                "buff_sell_price": 21.0,
+                "buff_sell_num": 10,
+                "c5_sell_price": None,
+                "c5_sell_num": None,
+                "change_1d_hint": 0.0,
+                "change_7d_hint": 0.0,
+                "change_30d_hint": 0.0,
+                "source": "steamdt",
+                "updated_at": now,
+            }
+        ],
+        db_path=db_file,
+    )
+    db.upsert_candles(
+        [
+            {
+                "market_hash_name": "Live Item",
+                "candle_date": "2026-11-20",
+                "steam_price": 60.0,
+                "uuyp_price": 38.0,
+                "eco_price": None,
+                "buff_price": 39.0,
+                "volume": 100,
+                "source": "demo",
+            },
+            {
+                "market_hash_name": "Live Item",
+                "candle_date": "2026-12-16",
+                "steam_price": 30.0,
+                "uuyp_price": 20.0,
+                "eco_price": None,
+                "buff_price": None,
+                "volume": 100,
+                "source": "csqaq",
+            },
+        ],
+        db_path=db_file,
+    )
+
+    db.clear_demo_market_data(db_path=db_file)
+    detail = db.fetch_item_detail("Live Item", db_path=db_file)
+    assert detail is not None
+    assert detail["eco_sell_price"] is None
+    assert detail["steam_buy_price"] is None
+    candles = db.fetch_item_candles("Live Item", days=60, db_path=db_file)
+    assert len(candles) == 1
+    assert candles[0]["candle_date"] == "2026-12-16"
+
+
+def test_spike_and_short_window_high_risk_detection():
+    item = {"market_hash_name": "Spike | Test (Minimal Wear)", "name_cn": "短线暴涨测试", "category": "步枪"}
+    snap = {
+        "steam_sell_price": 120.0,
+        "steam_buy_price": 112.0,
+        "steam_volume_24h": 200,
+        "uuyp_sell_price": 75.0,
+        "source": "csqaq",
+    }
+    # Only 4 candles with a huge 1-day jump (+20%) should still flag high risk (not bypassed by short history)
+    candles = [
+        {"candle_date": "2026-12-01", "steam_price": 100.0},
+        {"candle_date": "2026-12-02", "steam_price": 100.5},
+        {"candle_date": "2026-12-03", "steam_price": 100.0},
+        {"candle_date": "2026-12-04", "steam_price": 120.0},
+    ]
+    scored = score_item(item, snap, candles, strategy="balanced")
+    assert "单日异动风险" in scored["risk_tags"]
+    assert scored["risk_level"] == "high"
+
+    souvenir_item = {"market_hash_name": "Souvenir Dual Berettas | Briar (Field-Tested)", "name_cn": "纪念品 双持贝瑞塔 | 蔷薇", "category": "手枪"}
+    steady = [{"candle_date": f"2026-12-{d:02d}", "steam_price": 18.0} for d in range(1, 10)]
+    souv_scored = score_item(souvenir_item, {**snap, "steam_sell_price": 18.0, "steam_buy_price": 16.5, "uuyp_sell_price": 10.0}, steady, strategy="balanced")
+    assert "纪念品冷门风险" in souv_scored["risk_tags"]
+    assert souv_scored["risk_level"] == "high"
 
 
 def test_autostart_and_tray_settings_mocked(client: TestClient, monkeypatch):

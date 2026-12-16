@@ -493,7 +493,7 @@
           <div class="surface-card">
             <div class="card-header">
               <div>
-                <h2 class="section-title">二、历史 30 天滚动 7 天回测（即时检验可行性与卖出价误差）</h2>
+                <h2 class="section-title">二、历史 30/90 天滚动 7 天回测（即时检验可行性与卖出价误差）</h2>
                 <p class="muted small">严格按历史时间切片（无未来函数）模拟过去买入并持有 7 天后的实际扣费表现</p>
               </div>
               <div class="inline-actions">
@@ -502,12 +502,13 @@
                   <option value="cheap">折扣最狠策略</option>
                   <option value="fast">秒出回血快策略</option>
                 </select>
-                <button id="btnEnrichHistory" class="btn" type="button">扩充真实历史样本</button>
+                <button id="btnEnrichHistory" class="btn" type="button" title="按价格/品类/挂刀比均衡抽样拉取20件真实90日曲线，避免单一幸存者偏差">分层扩充历史库 (+20件)</button>
                 <button id="btnRunHistoricalBt" class="btn btn-primary" type="button">运行历史 7 天回测</button>
               </div>
             </div>
             <div id="btVerdictBanner" class="notice hidden" style="margin-bottom:12px;"></div>
             <div id="btCohortsGrid" class="kpi-grid hidden"></div>
+            <div id="btValidationCard" class="notice hidden" style="margin:12px 0;"></div>
             <div class="table-wrap">
               <table class="data-table compact">
                 <thead>
