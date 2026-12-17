@@ -32,6 +32,7 @@ const state = {
   currentDetailCandles: null,
   trendChartInstance: null,
   autofillPollTimer: null,
+  btCohortFilter: "recommended",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -908,42 +909,95 @@ async function runHistoricalBacktestUI() {
       body: JSON.stringify({
         hold_days: 7,
         goal: $("btGoalSelect").value || "safe",
+        cohort_filter: state.btCohortFilter || "recommended",
+        sample_limit: 100,
       }),
     });
+
+    const hp = res.history_progress || {};
+    const hpEl = $("btHistoryProgress");
+    if (hpEl && hp.deep_items_count != null) {
+      const autoNote = hp.is_history_enriching
+        ? "后台正在缓慢扩充中..."
+        : hp.auto_enrich_enabled
+        ? hp.deep_items_count >= hp.target_items
+          ? "已达到设定样本上限"
+          : "主行情空闲时每 5 分钟自动缓慢补齐 3 件"
+        : "已暂停后台自动扩充";
+      hpEl.textContent = `深度 90 天历史库：${hp.deep_items_count} / ${hp.target_items} 件（≥15 天有效样本 ${hp.items_15d_count ?? "--"} 件 · ${autoNote}）`;
+    }
+
     const banner = $("btVerdictBanner");
     banner.className = "notice ok";
     banner.textContent = res.feasibility_verdict;
     banner.classList.remove("hidden");
 
     const rec = res.recommended_cohort || {};
+    const highRec = res.high_score_cohort || {};
+    const nonRec = res.non_recommended_cohort || {};
     const base = res.baseline_cohort || {};
-    const risk = res.high_risk_cohort || {};
     const grid = $("btCohortsGrid");
     grid.classList.remove("hidden");
     grid.innerHTML = `
       <div class="kpi-card">
-        <div class="kpi-label">推荐组胜率 (≤0.75折且防亏) (${rec.count || 0}笔)</div>
+        <div class="kpi-label">推荐组胜率 (${rec.count || 0}笔)</div>
         <div class="kpi-value tabular text-success">${rec.success_rate_pct != null ? `${rec.success_rate_pct}%` : "--"}</div>
-        <div class="item-sub">平均 ${rec.avg_actual_zhe ?? "--"} 折 · 最差 ${rec.worst_ratio ?? "--"}</div>
+        <div class="item-sub">均 ${rec.avg_actual_zhe ?? "--"} 折 · 实亏本金率 ${rec.principal_loss_rate_pct ?? "--"}%</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">7日卖出价平均误差 (MAE%)</div>
-        <div class="kpi-value tabular text-success">${rec.mae_sell_price_pct != null ? `${rec.mae_sell_price_pct}%` : (base.mae_sell_price_pct != null ? `${base.mae_sell_price_pct}%` : "--")}</div>
-        <div class="item-sub">防亏达标率 ${rec.low_slippage_rate_pct ?? base.low_slippage_rate_pct ?? "--"}% · 最大滑点 ${rec.max_adverse_drift ?? base.max_adverse_drift ?? "--"}</div>
+        <div class="kpi-label">高评分推荐 (≥75分) (${highRec.count || 0}笔)</div>
+        <div class="kpi-value tabular text-success">${highRec.success_rate_pct != null ? `${highRec.success_rate_pct}%` : "--"}</div>
+        <div class="item-sub">亏折(>0.80) ${highRec.loss_over_080_rate_pct ?? "--"}% · 亏本率 ${highRec.principal_loss_rate_pct ?? "--"}%</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">未筛选对照组胜率 (${base.count || 0}笔)</div>
-        <div class="kpi-value tabular">${base.success_rate_pct != null ? `${base.success_rate_pct}%` : "--"}</div>
-        <div class="item-sub">平均 ${base.avg_actual_zhe ?? "--"} 折 · 高风险组 ${risk.success_rate_pct ?? "--"}%</div>
+        <div class="kpi-label">非推荐组对照组 (${nonRec.count || 0}笔)</div>
+        <div class="kpi-value tabular text-warning">${nonRec.success_rate_pct != null ? `${nonRec.success_rate_pct}%` : "--"}</div>
+        <div class="item-sub">亏折(>0.80) ${nonRec.loss_over_080_rate_pct ?? "--"}% · 亏本率 ${nonRec.principal_loss_rate_pct ?? "--"}%</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">算法胜率提升（超额收益）</div>
+        <div class="kpi-label">算法超额收益 / 7日MAE</div>
         <div class="kpi-value tabular ${Number(res.alpha_success_lift || 0) >= 0 ? "text-success" : "text-warning"}">${res.alpha_success_lift != null ? `${res.alpha_success_lift >= 0 ? "+" : ""}${res.alpha_success_lift}%` : "--"}</div>
-        <div class="item-sub">覆盖饰品数 ${res.items_tested} 件</div>
+        <div class="item-sub">全市场 ${res.items_tested} 件 · 推荐 MAE ${rec.mae_sell_price_pct ?? base.mae_sell_price_pct ?? "--"}%</div>
       </div>
     `;
 
+    const bandsCard = $("btScoreBandsCard");
+    const bandsBody = $("btScoreBandsBody");
+    if (bandsCard && bandsBody) {
+      const bandRows = [
+        { label: "推荐组 (通过全部风控与折扣)", ...rec },
+        { label: "高评分推荐 (≥75分)", ...highRec },
+        { label: "非推荐组 (被风控或高折拦截)", ...nonRec },
+        ...(res.score_bands || []),
+      ];
+      bandsBody.innerHTML = bandRows
+        .map((b) => {
+          const pLoss = b.principal_loss_rate_pct;
+          const pCls = pLoss == null ? "" : pLoss <= 1.0 ? "text-success" : pLoss >= 10.0 ? "text-danger" : "text-warning";
+          const o80 = b.loss_over_080_rate_pct;
+          const o80Cls = o80 == null ? "" : o80 <= 20.0 ? "text-success" : o80 >= 50.0 ? "text-danger" : "text-warning";
+          return `
+            <tr>
+              <td><strong>${escapeHtml(b.label)}</strong></td>
+              <td class="tabular">${b.count || 0}</td>
+              <td class="tabular">${b.success_rate_pct != null ? `${b.success_rate_pct}%` : "--"}</td>
+              <td class="tabular">${b.avg_actual_zhe != null ? `${b.avg_actual_zhe}折` : "--"}</td>
+              <td class="tabular ${o80Cls}">${o80 != null ? `${o80}%` : "--"}</td>
+              <td class="tabular">${b.heavy_loss_over_085_rate_pct != null ? `${b.heavy_loss_over_085_rate_pct}%` : "--"}</td>
+              <td class="tabular ${pCls}"><strong>${pLoss != null ? `${pLoss}%` : "--"}</strong></td>
+              <td class="tabular">${b.mae_sell_price_pct != null ? `${b.mae_sell_price_pct}%` : "--"}</td>
+            </tr>
+          `;
+        })
+        .join("");
+      bandsCard.classList.remove("hidden");
+    }
+
     const samples = res.samples || [];
+    const countLbl = $("btSampleCountLabel");
+    if (countLbl) {
+      countLbl.textContent = `当前分组共 ${res.sample_total_in_filter ?? samples.length} 笔，显示最近 ${samples.length} 笔`;
+    }
     const vCard = $("btValidationCard");
     if (vCard && res.validation) {
       const val = res.validation || {};
@@ -1038,9 +1092,9 @@ function renderRollingCacheHint(st) {
   if (st.is_autofilling) {
     hint.textContent = `后台正在自动补齐中（当前 ${cached}/${target} 件），达到上限后将自动转为每 ${mins} 分钟循环更新，无需手动操作。`;
   } else if (cached >= target) {
-    hint.textContent = `已自动缓存至上限（${cached}/${target} 件）；后台每隔 ${mins} 分钟自动滚动更新一批旧行情（下次：第 ${nextPage}/${totalPages} 批）。`;
+    hint.textContent = `已自动缓存至上限（${cached}/${target} 件）；后台每隔 ${mins} 分钟自动滚动更新一批旧行情（下次：第 ${nextPage}/${totalPages} 批） · 深度 90 天历史库 ${st.history_deep_items ?? "--"}/${st.history_target_items ?? 300} 件。`;
   } else {
-    hint.textContent = `当前本地已缓存 ${cached}/${target} 件；启动软件或调大上限后会自动温和补齐至上限，随后每 ${mins} 分钟循环更新。`;
+    hint.textContent = `当前本地已缓存 ${cached}/${target} 件；启动软件或调大上限后会自动温和补齐至上限，随后每 ${mins} 分钟循环更新 · 深度 90 天历史库 ${st.history_deep_items ?? "--"}/${st.history_target_items ?? 300} 件。`;
   }
 }
 
@@ -1055,6 +1109,8 @@ async function loadSettings() {
     $("settingPollMinutes").value = st.poll_interval_minutes || 15;
     $("settingCatalogTarget").value = String(st.catalog_target_items || 2000);
     $("settingSyncBatchSize").value = String(st.sync_batch_size || 500);
+    $("settingHistoryTarget").value = String(st.history_target_items || 300);
+    $("settingHistoryAutoEnrich").checked = st.history_auto_enrich !== false;
     $("settingWebhookUrl").value = st.webhook_url || "";
     $("settingAutoStart").checked = Boolean(st.auto_start);
     $("settingMinimizeToTray").checked = st.minimize_to_tray !== false;
@@ -1073,6 +1129,8 @@ async function saveSettings(syncAfter = false) {
       poll_interval_minutes: Number($("settingPollMinutes").value || 15),
       catalog_target_items: Number($("settingCatalogTarget").value || 2000),
       sync_batch_size: Number($("settingSyncBatchSize").value || 500),
+      history_target_items: Number($("settingHistoryTarget").value || 300),
+      history_auto_enrich: $("settingHistoryAutoEnrich").checked,
       webhook_url: $("settingWebhookUrl").value,
       auto_start: $("settingAutoStart").checked,
       minimize_to_tray: $("settingMinimizeToTray").checked,
@@ -1532,6 +1590,14 @@ function wireEvents() {
   });
 
   $("btnRunHistoricalBt").addEventListener("click", runHistoricalBacktestUI);
+
+  document.querySelectorAll("#btCohortPills .seg-btn").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      state.btCohortFilter = pill.dataset.cohort || "recommended";
+      document.querySelectorAll("#btCohortPills .seg-btn").forEach((p) => p.classList.toggle("active", p === pill));
+      runHistoricalBacktestUI();
+    });
+  });
 
   $("testCasesBody").addEventListener("click", async (e) => {
     const settleBtn = e.target.closest("button[data-settle-case]");

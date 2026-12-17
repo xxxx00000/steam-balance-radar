@@ -536,7 +536,14 @@ def build_smart_picks(
         and it.get("steam_net_sell")
         and it.get("ratio_sell") is not None
         and 0.42 <= float(it["ratio_sell"]) <= max_ratio
-        and (goal == "cheap" or (it.get("risk_level") != "high" and float(it.get("predicted_ratio_7d") or it["ratio_sell"]) <= max_ratio))
+        and (
+            goal == "cheap"
+            or (
+                it.get("risk_level") != "high"
+                and float(it.get("predicted_ratio_7d") or it["ratio_sell"]) <= max_ratio
+                and float(it.get("total_score") or 0.0) >= 68.0
+            )
+        )
     ]
 
     def _sort_rank(it: dict[str, Any]) -> tuple[int, int, float]:

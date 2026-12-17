@@ -28,6 +28,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "steamdt_batch_cursor": "0",
     "last_synced_page": "0",
     "total_sync_pages": "4",
+    "history_auto_enrich": "true",
+    "history_target_items": "300",
 }
 
 
@@ -279,6 +281,24 @@ def count_items(db_path: str | Path | None = None) -> int:
     """Return total catalog items stored in DB."""
     with get_conn(db_path) as conn:
         row = conn.execute("SELECT COUNT(*) AS cnt FROM items").fetchone()
+        return int(row["cnt"]) if row else 0
+
+
+def count_deep_history_items(min_steam_days: int = 45, db_path: str | Path | None = None) -> int:
+    """Return count of items having at least min_steam_days valid Steam price candles."""
+    with get_conn(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM (
+                SELECT market_hash_name
+                FROM history_candles
+                WHERE steam_price IS NOT NULL AND steam_price > 0
+                GROUP BY market_hash_name
+                HAVING COUNT(*) >= ?
+            )
+            """,
+            (int(min_steam_days),),
+        ).fetchone()
         return int(row["cnt"]) if row else 0
 
 

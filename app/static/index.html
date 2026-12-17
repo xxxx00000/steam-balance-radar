@@ -506,9 +506,40 @@
                 <button id="btnRunHistoricalBt" class="btn btn-primary" type="button">运行历史 7 天回测</button>
               </div>
             </div>
+            <div id="btHistoryProgress" class="setting-hint tabular" style="margin:0 0 10px;">后台运行且主缓存补齐后，每 5 分钟会自动缓慢扩充 3 件 90 天历史曲线用于长期验证。</div>
             <div id="btVerdictBanner" class="notice hidden" style="margin-bottom:12px;"></div>
             <div id="btCohortsGrid" class="kpi-grid hidden"></div>
             <div id="btValidationCard" class="notice hidden" style="margin:12px 0;"></div>
+            <div id="btScoreBandsCard" class="hidden" style="margin:12px 0;">
+              <div style="font-size:12.5px;font-weight:600;margin-bottom:6px;color:var(--text-primary);">各分组与评分段「会不会亏」防亏对比检验</div>
+              <div class="table-wrap">
+                <table class="data-table compact">
+                  <thead>
+                    <tr>
+                      <th>分组 / 评分段</th>
+                      <th>交易数</th>
+                      <th>7天达标率 (≤0.75防滑)</th>
+                      <th>实得均折</th>
+                      <th>亏折率 (&gt;0.80)</th>
+                      <th>重亏率 (&gt;0.85)</th>
+                      <th>亏本率 (≥1.00)</th>
+                      <th>7日卖出 MAE</th>
+                    </tr>
+                  </thead>
+                  <tbody id="btScoreBandsBody"></tbody>
+                </table>
+              </div>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0;">
+              <div class="segmented compact" id="btCohortPills">
+                <button class="seg-btn active" data-cohort="recommended" type="button">推荐组</button>
+                <button class="seg-btn" data-cohort="high_score" type="button">高评分推荐 (≥75)</button>
+                <button class="seg-btn" data-cohort="recommended_fail" type="button">推荐未达标复盘</button>
+                <button class="seg-btn" data-cohort="non_recommended" type="button">非推荐组</button>
+                <button class="seg-btn" data-cohort="all" type="button">全部明细</button>
+              </div>
+              <span id="btSampleCountLabel" class="muted small tabular"></span>
+            </div>
             <div class="table-wrap">
               <table class="data-table compact">
                 <thead>
@@ -610,11 +641,26 @@
                 <div id="rollingCacheHint" class="setting-hint tabular">当前本地已缓存 -- 件，将按批次分时拉取并循环更新。</div>
 
                 <label class="field">
+                  <span>90 天回测历史样本库目标规模</span>
+                  <select id="settingHistoryTarget" class="select">
+                    <option value="150">150 件</option>
+                    <option value="300">300 件（推荐）</option>
+                    <option value="500">500 件</option>
+                    <option value="800">800 件（深度大样本）</option>
+                  </select>
+                </label>
+
+                <label class="field">
                   <span>Webhook 预警推送地址（可选，支持飞书 / Discord）</span>
                   <input id="settingWebhookUrl" class="input" type="url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
                 </label>
 
                 <div class="grouped-switches">
+                  <label class="switch-row">
+                    <input id="settingHistoryAutoEnrich" class="switch-input" type="checkbox" checked />
+                    <span class="switch-track"></span>
+                    <span>后台空闲时缓慢扩充 90 天历史回测库（每 5 分钟补 3 件，不触发限流）</span>
+                  </label>
                   <label class="switch-row">
                     <input id="settingAutoStart" class="switch-input" type="checkbox" />
                     <span class="switch-track"></span>

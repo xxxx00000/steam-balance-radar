@@ -14,15 +14,19 @@ from app.services.notifier import evaluate_alerts
 
 _scheduler: AsyncIOScheduler | None = None
 _JOB_ID = "market_sync_job"
+_HISTORY_JOB_ID = "history_enrich_job"
 
 AUTOFILL_INTERVAL_SEC: float = 12.0
 AUTOFILL_MAX_BATCHES_PER_RUN: int = 15
+HISTORY_ENRICH_INTERVAL_MINUTES: int = 5
+HISTORY_ENRICH_BATCH_SIZE: int = 3
 
 _sync_lock: asyncio.Lock | None = None
 _sync_lock_loop: asyncio.AbstractEventLoop | None = None
 _autofill_task: asyncio.Task[Any] | None = None
 _autofill_running: bool = False
 _sync_in_progress: bool = False
+_history_enrich_running: bool = False
 
 
 def _get_sync_lock() -> asyncio.Lock:
@@ -36,10 +40,11 @@ def _get_sync_lock() -> asyncio.Lock:
 
 
 def get_sync_runtime_status() -> dict[str, bool]:
-    """Expose live background auto-fill and active sync flags."""
+    """Expose live background auto-fill, history enrichment, and active sync flags."""
     return {
         "is_autofilling": _autofill_running,
         "is_syncing": _sync_in_progress,
+        "is_history_enriching": _history_enrich_running,
     }
 
 
@@ -121,6 +126,47 @@ async def _autofill_loop() -> None:
         _autofill_running = False
 
 
+def needs_history_enrich() -> bool:
+    """Return True when background idle loop should gently enrich more 90-day history curves."""
+    settings = db.get_all_settings()
+    if settings.get("provider_mode", "demo") == "demo":
+        return False
+    if settings.get("history_auto_enrich", "true") != "true":
+        return False
+    if not settings.get("csqaq_token", "").strip():
+        return False
+    if needs_autofill():
+        return False
+    try:
+        target = max(50, min(1000, int(settings.get("history_target_items", "300") or 300)))
+    except ValueError:
+        target = 300
+    return db.count_deep_history_items(min_steam_days=45) < target
+
+
+async def run_history_enrich_step(batch_size: int = HISTORY_ENRICH_BATCH_SIZE) -> dict[str, Any]:
+    """Gently enrich a small batch of 90-day historical curves when idle without blocking sync."""
+    global _history_enrich_running
+    if not needs_history_enrich():
+        return {"ok": True, "enriched_count": 0, "skipped": True}
+    lock = _get_sync_lock()
+    if lock.locked():
+        return {"ok": True, "enriched_count": 0, "skipped": True}
+
+    from app.services.backtest import enrich_history_for_backtest
+
+    async with lock:
+        _history_enrich_running = True
+        try:
+            return await enrich_history_for_backtest(limit=max(1, int(batch_size)))
+        finally:
+            _history_enrich_running = False
+
+
+async def _history_enrich_tick() -> None:
+    await run_history_enrich_step(batch_size=HISTORY_ENRICH_BATCH_SIZE)
+
+
 def trigger_autofill_if_needed() -> bool:
     """Schedule background auto-fill task on the running loop if cache is below target."""
     global _autofill_task
@@ -161,6 +207,13 @@ def start_scheduler() -> None:
         id=_JOB_ID,
         replace_existing=True,
     )
+    _scheduler.add_job(
+        _history_enrich_tick,
+        trigger="interval",
+        minutes=HISTORY_ENRICH_INTERVAL_MINUTES,
+        id=_HISTORY_JOB_ID,
+        replace_existing=True,
+    )
     _scheduler.start()
     trigger_autofill_if_needed()
 
@@ -181,12 +234,13 @@ def reschedule(minutes: int) -> None:
 
 def shutdown_scheduler() -> None:
     """Stop the background scheduler and cancel any pending auto-fill task cleanly."""
-    global _scheduler, _autofill_task, _autofill_running, _sync_in_progress
+    global _scheduler, _autofill_task, _autofill_running, _sync_in_progress, _history_enrich_running
     if _autofill_task is not None and not _autofill_task.done():
         _autofill_task.cancel()
     _autofill_task = None
     _autofill_running = False
     _sync_in_progress = False
+    _history_enrich_running = False
     if _scheduler is not None:
         if _scheduler.running:
             _scheduler.shutdown(wait=False)

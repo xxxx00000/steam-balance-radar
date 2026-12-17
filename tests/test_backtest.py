@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import asyncio
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app import db
 from app.main import app
-from app.services import autostart
+from app.services import autostart, backtest as backtest_svc, scheduler
 from app.services.backtest import evaluate_case_outcome
 from app.services.scoring import score_item
 
@@ -265,3 +266,79 @@ def test_autostart_and_tray_settings_mocked(client: TestClient, monkeypatch):
     assert put_off.status_code == 200
     assert put_off.json()["settings"]["auto_start"] is False
     assert reg_state["enabled"] is False
+
+
+def test_cohort_filter_score_bands_and_loss_metrics(client: TestClient):
+    rec_resp = client.post(
+        "/api/backtest/historical",
+        json={"hold_days": 7, "goal": "safe", "cohort_filter": "recommended", "sample_limit": 50},
+    )
+    assert rec_resp.status_code == 200
+    rec_data = rec_resp.json()
+    assert rec_data["cohort_filter"] == "recommended"
+    assert all(s["is_recommended"] is True for s in rec_data["samples"])
+    assert len(rec_data["score_bands"]) == 5
+    assert "loss_over_080_rate_pct" in rec_data["recommended_cohort"]
+    assert "principal_loss_rate_pct" in rec_data["recommended_cohort"]
+    assert "high_score_cohort" in rec_data and "non_recommended_cohort" in rec_data
+    assert "deep_items_count" in rec_data["history_progress"]
+
+    non_resp = client.post(
+        "/api/backtest/historical",
+        json={"hold_days": 7, "goal": "safe", "cohort_filter": "non_recommended", "sample_limit": 50},
+    )
+    assert non_resp.status_code == 200
+    non_data = non_resp.json()
+    assert non_data["cohort_filter"] == "non_recommended"
+    assert all(s["is_recommended"] is False for s in non_data["samples"])
+
+    high_resp = client.post(
+        "/api/backtest/historical",
+        json={"hold_days": 7, "goal": "safe", "cohort_filter": "high_score", "sample_limit": 50},
+    )
+    assert high_resp.status_code == 200
+    high_data = high_resp.json()
+    assert all(s["is_recommended"] is True and s["total_score"] >= 75.0 for s in high_data["samples"])
+
+
+def test_background_slow_history_enrichment_and_settings(tmp_path, monkeypatch):
+    db_file = tmp_path / "bg_hist.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_file))
+    with TestClient(app) as tc:
+        # Demo mode skips slow history enrich
+        assert scheduler.needs_history_enrich() is False
+
+        put_resp = tc.put(
+            "/api/settings",
+            json={"history_auto_enrich": False, "history_target_items": 500},
+        )
+        assert put_resp.status_code == 200
+        st = put_resp.json()["settings"]
+        assert st["history_auto_enrich"] is False
+        assert st["history_target_items"] == 500
+        assert "history_deep_items" in st
+
+    # Switch to hybrid with CSQAQ token and market cache already filled (target=100 vs seeded items >= 40; set target=40)
+    db.update_settings(
+        {
+            "provider_mode": "hybrid",
+            "csqaq_token": "mock_csqaq",
+            "catalog_target_items": "40",
+            "history_auto_enrich": "true",
+            "history_target_items": "300",
+        }
+    )
+    monkeypatch.setattr(scheduler, "needs_autofill", lambda: False)
+    assert scheduler.needs_history_enrich() is True
+
+    called = {"limit": None}
+
+    async def fake_enrich(limit: int = 20):
+        called["limit"] = limit
+        return {"ok": True, "enriched_count": limit}
+
+    monkeypatch.setattr(backtest_svc, "enrich_history_for_backtest", fake_enrich)
+    res = asyncio.run(scheduler.run_history_enrich_step(batch_size=3))
+    assert res["ok"] is True
+    assert called["limit"] == 3
+    assert scheduler.get_sync_runtime_status()["is_history_enriching"] is False

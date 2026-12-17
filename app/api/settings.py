@@ -40,6 +40,8 @@ class SettingsUpdate(BaseModel):
     catalog_target_items: int | None = Field(default=None, ge=100, le=5000)
     sync_batch_size: int | None = Field(default=None, ge=100, le=500)
     reset_sync_cursor: bool | None = None
+    history_auto_enrich: bool | None = None
+    history_target_items: int | None = Field(default=None, ge=50, le=1000)
 
 
 class ProviderTestRequest(BaseModel):
@@ -78,6 +80,10 @@ def _public_settings_view() -> dict[str, Any]:
         "last_synced_page": last_page,
         "total_sync_pages": total_pages,
         "cached_items_count": db.count_items(),
+        "history_auto_enrich": raw.get("history_auto_enrich", "true") == "true",
+        "history_target_items": max(50, min(1000, int(raw.get("history_target_items", "300") or 300))),
+        "history_deep_items": db.count_deep_history_items(min_steam_days=45),
+        "history_15d_items": db.count_deep_history_items(min_steam_days=15),
         **scheduler.get_sync_runtime_status(),
     }
 
@@ -124,6 +130,10 @@ async def put_settings(payload: SettingsUpdate) -> dict[str, Any]:
     curr_cursor = int(raw_now.get("csqaq_page_cursor", "1") or 1)
     if payload.reset_sync_cursor or curr_cursor > new_total_pages:
         updates["csqaq_page_cursor"] = "1"
+    if payload.history_auto_enrich is not None:
+        updates["history_auto_enrich"] = "true" if payload.history_auto_enrich else "false"
+    if payload.history_target_items is not None:
+        updates["history_target_items"] = str(payload.history_target_items)
 
     if updates:
         db.update_settings(updates)

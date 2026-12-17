@@ -52,6 +52,8 @@ class HistoricalBacktestRequest(BaseModel):
     max_success_ratio: float = Field(0.75, ge=0.50, le=1.0)
     max_drift: float = Field(0.03, ge=0.0, le=0.3)
     max_price_drop_pct: float = Field(5.0, ge=0.0, le=50.0)
+    cohort_filter: Literal["recommended", "high_score", "recommended_fail", "non_recommended", "all"] = "recommended"
+    sample_limit: int = Field(100, ge=10, le=300)
 
 
 class EnrichHistoryRequest(BaseModel):
@@ -133,6 +135,8 @@ def historical_backtest(payload: HistoricalBacktestRequest | None = None) -> dic
         max_success_ratio=req.max_success_ratio,
         max_drift=req.max_drift,
         max_price_drop_pct=req.max_price_drop_pct,
+        cohort_filter=req.cohort_filter,
+        sample_limit=req.sample_limit,
     )
 
 

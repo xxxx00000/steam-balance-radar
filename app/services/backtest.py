@@ -360,11 +360,15 @@ def _summarize_cohort(trades: list[dict[str, Any]]) -> dict[str, Any]:
             "avg_predicted_ratio": None,
             "avg_actual_ratio": None,
             "avg_actual_zhe": None,
+            "median_actual_zhe": None,
             "avg_drift": None,
             "mae_ratio_drift": None,
             "mae_sell_price_pct": None,
             "max_adverse_drift": None,
             "worst_ratio": None,
+            "loss_over_080_rate_pct": None,
+            "heavy_loss_over_085_rate_pct": None,
+            "principal_loss_rate_pct": None,
         }
     wins = sum(1 for t in trades if t["is_success"])
     low_slip = sum(1 for t in trades if t.get("is_low_slippage"))
@@ -374,19 +378,25 @@ def _summarize_cohort(trades: list[dict[str, Any]]) -> dict[str, Any]:
     abs_drifts = [abs(d) for d in drifts]
     abs_sell_errs = [t["abs_sell_price_error_pct"] for t in trades if t.get("abs_sell_price_error_pct") is not None]
     avg_act = round(statistics.mean(acts), 4)
+    med_act = round(statistics.median(acts), 4)
+    n = len(trades)
     return {
-        "count": len(trades),
+        "count": n,
         "success_count": wins,
-        "success_rate_pct": round((wins / len(trades)) * 100.0, 1),
-        "low_slippage_rate_pct": round((low_slip / len(trades)) * 100.0, 1),
+        "success_rate_pct": round((wins / n) * 100.0, 1),
+        "low_slippage_rate_pct": round((low_slip / n) * 100.0, 1),
         "avg_predicted_ratio": round(statistics.mean(preds), 4),
         "avg_actual_ratio": avg_act,
         "avg_actual_zhe": round(avg_act * 10.0, 2),
+        "median_actual_zhe": round(med_act * 10.0, 2),
         "avg_drift": round(statistics.mean(drifts), 4),
         "mae_ratio_drift": round(statistics.mean(abs_drifts), 4),
         "mae_sell_price_pct": round(statistics.mean(abs_sell_errs), 2) if abs_sell_errs else None,
         "max_adverse_drift": round(max(drifts), 4),
         "worst_ratio": round(max(acts), 4),
+        "loss_over_080_rate_pct": round((sum(1 for a in acts if a > 0.80) / n) * 100.0, 1),
+        "heavy_loss_over_085_rate_pct": round((sum(1 for a in acts if a > 0.85) / n) * 100.0, 1),
+        "principal_loss_rate_pct": round((sum(1 for a in acts if a >= 1.00) / n) * 100.0, 1),
     }
 
 
@@ -396,6 +406,8 @@ def run_historical_backtest(
     max_success_ratio: float = 0.75,
     max_drift: float = 0.03,
     max_price_drop_pct: float = 5.0,
+    cohort_filter: str = "recommended",
+    sample_limit: int = 100,
 ) -> dict[str, Any]:
     """Run rolling point-in-time T -> T+hold_days backtest testing <= max_success_ratio & sell-price drift."""
     strategy = GOAL_TO_STRATEGY.get(goal, "balanced")
@@ -542,11 +554,33 @@ def run_historical_backtest(
             items_tested += 1
 
     rec_trades = [tr for tr in all_trades if tr["is_recommended"]]
+    high_score_trades = [tr for tr in rec_trades if tr["total_score"] >= 75.0]
+    non_rec_trades = [tr for tr in all_trades if not tr["is_recommended"]]
     high_risk_trades = [tr for tr in all_trades if tr["risk_level"] == "high"]
 
     rec_summary = _summarize_cohort(rec_trades)
+    high_score_summary = _summarize_cohort(high_score_trades)
+    non_rec_summary = _summarize_cohort(non_rec_trades)
     base_summary = _summarize_cohort(all_trades)
     risk_summary = _summarize_cohort(high_risk_trades)
+
+    score_bands = []
+    for label, lo, hi in [
+        ("0-50分", 0.0, 50.0),
+        ("50-65分", 50.0, 65.0),
+        ("65-75分", 65.0, 75.0),
+        ("75-82分", 75.0, 82.0),
+        ("82-100分", 82.0, 101.0),
+    ]:
+        band_trades = [tr for tr in all_trades if lo <= float(tr["total_score"]) < hi]
+        score_bands.append(
+            {
+                "label": label,
+                "min_score": lo,
+                "max_score": min(100.0, hi),
+                **_summarize_cohort(band_trades),
+            }
+        )
 
     failure_counts: dict[str, int] = defaultdict(int)
     for tr in rec_trades:
@@ -685,21 +719,50 @@ def run_historical_backtest(
             )
         )
 
-    samples = sorted(all_trades, key=lambda x: (x["entry_date"], x["total_score"]), reverse=True)[:50]
+    filter_pools = {
+        "recommended": rec_trades,
+        "high_score": high_score_trades,
+        "recommended_fail": [tr for tr in rec_trades if not tr["is_success"]],
+        "non_recommended": non_rec_trades,
+        "all": all_trades,
+    }
+    clean_filter = cohort_filter if cohort_filter in filter_pools else "recommended"
+    pool = filter_pools[clean_filter]
+    safe_limit = max(10, min(300, int(sample_limit)))
+    samples = sorted(pool, key=lambda x: (x["entry_date"], x["total_score"]), reverse=True)[:safe_limit]
+
+    from app.services import scheduler
+
+    settings_now = db.get_all_settings()
+    runtime_status = scheduler.get_sync_runtime_status()
+    history_target = max(50, min(1000, int(settings_now.get("history_target_items", "300") or 300)))
+    history_progress = {
+        "deep_items_count": db.count_deep_history_items(min_steam_days=45),
+        "items_15d_count": db.count_deep_history_items(min_steam_days=15),
+        "target_items": history_target,
+        "auto_enrich_enabled": settings_now.get("history_auto_enrich", "true") == "true",
+        "is_history_enriching": bool(runtime_status.get("is_history_enriching", False)),
+    }
 
     return {
         "hold_days": hold_days,
         "goal": goal,
+        "cohort_filter": clean_filter,
+        "sample_total_in_filter": len(pool),
         "items_tested": items_tested,
         "max_success_ratio": max_success_ratio,
         "max_drift": max_drift,
         "max_price_drop_pct": max_price_drop_pct,
         "recommended_cohort": rec_summary,
+        "high_score_cohort": high_score_summary,
+        "non_recommended_cohort": non_rec_summary,
         "baseline_cohort": base_summary,
         "high_risk_cohort": risk_summary,
+        "score_bands": score_bands,
         "alpha_success_lift": alpha_lift,
         "failure_breakdown": failure_breakdown,
         "validation": validation,
+        "history_progress": history_progress,
         "feasibility_verdict": verdict,
         "samples": samples,
     }
