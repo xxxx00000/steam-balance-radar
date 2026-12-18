@@ -10,6 +10,8 @@ from fastapi.testclient import TestClient
 
 from app import db
 from app.main import app
+from app.providers.base import HistoryPoint
+from app.providers.csqaq import CSQAQProvider
 from app.services import autostart, backtest as backtest_svc, scheduler
 from app.services.backtest import evaluate_case_outcome
 from app.services.scoring import score_item
@@ -342,3 +344,69 @@ def test_background_slow_history_enrichment_and_settings(tmp_path, monkeypatch):
     assert res["ok"] is True
     assert called["limit"] == 3
     assert scheduler.get_sync_runtime_status()["is_history_enriching"] is False
+
+
+def test_enrich_history_never_loops_on_sparse_item(tmp_path, monkeypatch):
+    db_file = tmp_path / "no_loop.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_file))
+    db.init_db()
+    db.update_settings({"provider_mode": "hybrid", "csqaq_token": "mock_csqaq"})
+
+    now = db.utc_now_iso()
+    items = []
+    snaps = []
+    for idx in range(6):
+        mhn = f"AK-47 | SparseTest {idx:02d}"
+        items.append(
+            {
+                "market_hash_name": mhn,
+                "name_cn": f"AK | 稀疏测试 {idx:02d}",
+                "category": "步枪",
+                "rarity": "保密",
+                "csqaq_good_id": 5000 + idx,
+                "uuyp_id": None,
+                "buff_id": None,
+                "c5_id": None,
+                "image_url": None,
+                "updated_at": now,
+            }
+        )
+        snaps.append(
+            {
+                "market_hash_name": mhn,
+                "steam_sell_price": 100.0,
+                "steam_buy_price": 90.0,
+                "steam_volume_24h": 200 - idx * 10,
+                "steam_buy_num": 50,
+                "uuyp_sell_price": 62.0,
+                "uuyp_buy_price": None,
+                "uuyp_sell_num": 40,
+                "eco_sell_price": None,
+                "eco_sell_num": None,
+                "buff_sell_price": 64.0,
+                "buff_sell_num": 40,
+                "c5_sell_price": None,
+                "c5_sell_num": None,
+                "change_1d_hint": 0.0,
+                "change_7d_hint": 0.0,
+                "change_30d_hint": 0.0,
+                "source": "csqaq",
+                "updated_at": now,
+            }
+        )
+    db.upsert_items_and_snapshots(items, snaps)
+
+    # Mock CSQAQ returning only 20 sparse Steam days (< 30) per item; previously this looped infinitely
+    async def fake_history_multi(self, good_id: int, days: int = 90):
+        return [
+            HistoryPoint(candle_date=f"2026-11-{d + 1:02d}", steam_price=100.0, uuyp_price=62.0, volume=80)
+            for d in range(20)
+        ]
+
+    monkeypatch.setattr(CSQAQProvider, "fetch_history_multi", fake_history_multi)
+
+    r1 = asyncio.run(backtest_svc.enrich_history_for_backtest(limit=3))
+    r2 = asyncio.run(backtest_svc.enrich_history_for_backtest(limit=3))
+    assert r1["enriched_count"] == 3
+    assert r2["enriched_count"] == 3
+    assert set(r1["enriched_items"]).isdisjoint(set(r2["enriched_items"]))

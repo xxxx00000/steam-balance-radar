@@ -30,6 +30,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "total_sync_pages": "4",
     "history_auto_enrich": "true",
     "history_target_items": "300",
+    "last_history_enrich_at": "",
+    "last_history_enrich_msg": "",
 }
 
 
@@ -216,7 +218,24 @@ def init_db(db_path: str | Path | None = None) -> None:
                 "uuyp_id": "TEXT",
                 "buff_id": "TEXT",
                 "c5_id": "TEXT",
+                "history_90d_fetched_at": "TEXT",
             },
+        )
+        # Idempotently backfill existing 90d-fetched items so already-fetched sparse items aren't retried in a loop
+        conn.execute(
+            """
+            UPDATE items
+            SET history_90d_fetched_at = COALESCE(NULLIF(updated_at, ''), ?)
+            WHERE (history_90d_fetched_at IS NULL OR history_90d_fetched_at = '')
+              AND market_hash_name IN (
+                  SELECT market_hash_name
+                  FROM history_candles
+                  WHERE COALESCE(source, '') != 'demo'
+                  GROUP BY market_hash_name
+                  HAVING COUNT(*) >= 60
+              )
+            """,
+            (utc_now_iso(),),
         )
         _ensure_columns(
             conn,
@@ -284,7 +303,7 @@ def count_items(db_path: str | Path | None = None) -> int:
         return int(row["cnt"]) if row else 0
 
 
-def count_deep_history_items(min_steam_days: int = 45, db_path: str | Path | None = None) -> int:
+def count_deep_history_items(min_steam_days: int = 30, db_path: str | Path | None = None) -> int:
     """Return count of items having at least min_steam_days valid Steam price candles."""
     with get_conn(db_path) as conn:
         row = conn.execute(
@@ -300,6 +319,20 @@ def count_deep_history_items(min_steam_days: int = 45, db_path: str | Path | Non
             (int(min_steam_days),),
         ).fetchone()
         return int(row["cnt"]) if row else 0
+
+
+def mark_item_history_90d_fetched(
+    market_hash_name: str,
+    fetched_at: str | None = None,
+    db_path: str | Path | None = None,
+) -> None:
+    """Record timestamp of last 90-day CSQAQ history attempt so sparse items are skipped cleanly."""
+    ts = fetched_at or utc_now_iso()
+    with get_conn(db_path) as conn:
+        conn.execute(
+            "UPDATE items SET history_90d_fetched_at = ? WHERE market_hash_name = ?",
+            (ts, market_hash_name),
+        )
 
 
 def clear_demo_market_data(db_path: str | Path | None = None) -> None:

@@ -82,8 +82,10 @@ def _public_settings_view() -> dict[str, Any]:
         "cached_items_count": db.count_items(),
         "history_auto_enrich": raw.get("history_auto_enrich", "true") == "true",
         "history_target_items": max(50, min(1000, int(raw.get("history_target_items", "300") or 300))),
-        "history_deep_items": db.count_deep_history_items(min_steam_days=45),
+        "history_deep_items": db.count_deep_history_items(min_steam_days=30),
         "history_15d_items": db.count_deep_history_items(min_steam_days=15),
+        "last_history_enrich_at": raw.get("last_history_enrich_at", ""),
+        "last_history_enrich_msg": raw.get("last_history_enrich_msg", ""),
         **scheduler.get_sync_runtime_status(),
     }
 

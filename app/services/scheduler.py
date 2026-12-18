@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -18,7 +19,8 @@ _HISTORY_JOB_ID = "history_enrich_job"
 
 AUTOFILL_INTERVAL_SEC: float = 12.0
 AUTOFILL_MAX_BATCHES_PER_RUN: int = 15
-HISTORY_ENRICH_INTERVAL_MINUTES: int = 5
+HISTORY_ENRICH_INTERVAL_MINUTES: int = 3
+HISTORY_ENRICH_FIRST_DELAY_SEC: int = 60
 HISTORY_ENRICH_BATCH_SIZE: int = 3
 
 _sync_lock: asyncio.Lock | None = None
@@ -141,7 +143,7 @@ def needs_history_enrich() -> bool:
         target = max(50, min(1000, int(settings.get("history_target_items", "300") or 300)))
     except ValueError:
         target = 300
-    return db.count_deep_history_items(min_steam_days=45) < target
+    return db.count_deep_history_items(min_steam_days=30) < target
 
 
 async def run_history_enrich_step(batch_size: int = HISTORY_ENRICH_BATCH_SIZE) -> dict[str, Any]:
@@ -158,7 +160,20 @@ async def run_history_enrich_step(batch_size: int = HISTORY_ENRICH_BATCH_SIZE) -
     async with lock:
         _history_enrich_running = True
         try:
-            return await enrich_history_for_backtest(limit=max(1, int(batch_size)))
+            res = await enrich_history_for_backtest(limit=max(1, int(batch_size)))
+            if res.get("ok") and (res.get("enriched_count", 0) > 0 or res.get("attempted_count", 0) > 0):
+                msg = str(res.get("message") or "")
+                db.update_settings(
+                    {
+                        "last_history_enrich_at": db.utc_now_iso(),
+                        "last_history_enrich_msg": msg,
+                    }
+                )
+                print(
+                    f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Background history enrich: {msg}",
+                    flush=True,
+                )
+            return res
         finally:
             _history_enrich_running = False
 
@@ -211,6 +226,7 @@ def start_scheduler() -> None:
         _history_enrich_tick,
         trigger="interval",
         minutes=HISTORY_ENRICH_INTERVAL_MINUTES,
+        next_run_time=datetime.now(timezone.utc) + timedelta(seconds=HISTORY_ENRICH_FIRST_DELAY_SEC),
         id=_HISTORY_JOB_ID,
         replace_existing=True,
     )

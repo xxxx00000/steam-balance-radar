@@ -32,6 +32,7 @@ const state = {
   currentDetailCandles: null,
   trendChartInstance: null,
   autofillPollTimer: null,
+  historyPollTimer: null,
   btCohortFilter: "recommended",
 };
 
@@ -186,10 +187,30 @@ function updateTopbarSummary(s = {}) {
   }
 }
 
+function syncHistoryProgressPolling(shouldPoll) {
+  if (shouldPoll && !state.historyPollTimer) {
+    state.historyPollTimer = setInterval(async () => {
+      const activeId = document.querySelector(".tab-panel.active")?.id;
+      if (activeId !== "tab-backtest") {
+        clearInterval(state.historyPollTimer);
+        state.historyPollTimer = null;
+        return;
+      }
+      await refreshHistoryProgressFromSettings();
+    }, 20000);
+  } else if (!shouldPoll && state.historyPollTimer) {
+    clearInterval(state.historyPollTimer);
+    state.historyPollTimer = null;
+  }
+}
+
 function initTabs() {
   document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.dataset.tab;
+      if (target !== "backtest") {
+        syncHistoryProgressPolling(false);
+      }
       const title = btn.dataset.title || btn.textContent.trim();
       $("activeViewTitle").textContent = title;
       document.querySelectorAll(".nav-item[data-tab]").forEach((b) => b.classList.toggle("active", b === btn));
@@ -826,7 +847,46 @@ async function loadHoldings() {
 }
 
 /* ==================== Backtest & 7-Day Test Cases ==================== */
+function renderHistoryProgressBanner(hp = {}) {
+  const hpEl = $("btHistoryProgress");
+  if (!hpEl || hp.deep_items_count == null) return;
+  const activeId = document.querySelector(".tab-panel.active")?.id;
+  const needPoll = activeId === "tab-backtest" && hp.auto_enrich_enabled && hp.deep_items_count < hp.target_items;
+  syncHistoryProgressPolling(needPoll);
+
+  const autoNote = hp.is_history_enriching
+    ? "后台正在缓慢扩充中..."
+    : hp.auto_enrich_enabled
+    ? hp.deep_items_count >= hp.target_items
+      ? "已达到设定样本上限"
+      : "主行情空闲时每 3 分钟自动缓慢补齐 3 件"
+    : "已暂停后台自动扩充";
+  const lastTimeNote = hp.last_history_enrich_at
+    ? ` · 最近后台扩充 ${new Date(hp.last_history_enrich_at).toLocaleTimeString()}`
+    : "";
+  hpEl.textContent = `深度 90 天历史库：${hp.deep_items_count} / ${hp.target_items} 件（≥15 天有效样本 ${hp.items_15d_count ?? "--"} 件 · ${autoNote}${lastTimeNote}）`;
+}
+
+async function refreshHistoryProgressFromSettings() {
+  try {
+    const res = await apiFetch("/api/settings");
+    const st = res.settings || {};
+    renderHistoryProgressBanner({
+      deep_items_count: st.history_deep_items,
+      items_15d_count: st.history_15d_items,
+      target_items: st.history_target_items,
+      auto_enrich_enabled: st.history_auto_enrich,
+      is_history_enriching: st.is_history_enriching,
+      last_history_enrich_at: st.last_history_enrich_at,
+      last_history_enrich_msg: st.last_history_enrich_msg,
+    });
+  } catch (_err) {
+    /* ignore transient settings poll errors */
+  }
+}
+
 async function loadTestCases() {
+  refreshHistoryProgressFromSettings();
   try {
     const data = await apiFetch("/api/backtest/cases");
     const s = data.summary || {};
@@ -914,18 +974,7 @@ async function runHistoricalBacktestUI() {
       }),
     });
 
-    const hp = res.history_progress || {};
-    const hpEl = $("btHistoryProgress");
-    if (hpEl && hp.deep_items_count != null) {
-      const autoNote = hp.is_history_enriching
-        ? "后台正在缓慢扩充中..."
-        : hp.auto_enrich_enabled
-        ? hp.deep_items_count >= hp.target_items
-          ? "已达到设定样本上限"
-          : "主行情空闲时每 5 分钟自动缓慢补齐 3 件"
-        : "已暂停后台自动扩充";
-      hpEl.textContent = `深度 90 天历史库：${hp.deep_items_count} / ${hp.target_items} 件（≥15 天有效样本 ${hp.items_15d_count ?? "--"} 件 · ${autoNote}）`;
-    }
+    renderHistoryProgressBanner(res.history_progress || {});
 
     const banner = $("btVerdictBanner");
     banner.className = "notice ok";

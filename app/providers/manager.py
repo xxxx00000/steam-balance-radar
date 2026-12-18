@@ -265,6 +265,8 @@ async def enrich_item_history_only(market_hash_name: str, days: int = 90) -> boo
         return False
 
     points = await provider.fetch_history_multi(int(good_id), days=days)
+    if days >= 60:
+        db.mark_item_history_90d_fetched(market_hash_name)
     if len(points) < 10:
         return False
 

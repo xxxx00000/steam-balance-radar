@@ -737,11 +737,13 @@ def run_historical_backtest(
     runtime_status = scheduler.get_sync_runtime_status()
     history_target = max(50, min(1000, int(settings_now.get("history_target_items", "300") or 300)))
     history_progress = {
-        "deep_items_count": db.count_deep_history_items(min_steam_days=45),
+        "deep_items_count": db.count_deep_history_items(min_steam_days=30),
         "items_15d_count": db.count_deep_history_items(min_steam_days=15),
         "target_items": history_target,
         "auto_enrich_enabled": settings_now.get("history_auto_enrich", "true") == "true",
         "is_history_enriching": bool(runtime_status.get("is_history_enriching", False)),
+        "last_history_enrich_at": settings_now.get("last_history_enrich_at", ""),
+        "last_history_enrich_msg": settings_now.get("last_history_enrich_msg", ""),
     }
 
     return {
@@ -768,51 +770,8 @@ def run_historical_backtest(
     }
 
 
-async def enrich_history_for_backtest(limit: int = 20) -> dict[str, Any]:
-    """Fetch 90-day CSQAQ curves using stratified unbiased sampling across price/ratio/category buckets."""
-    csqaq_token = db.get_setting("csqaq_token", "").strip()
-    if not csqaq_token:
-        return {"ok": False, "enriched_count": 0, "message": "未配置 CSQAQ ApiToken"}
-
-    rows = db.fetch_all_items_with_snapshots()
-    candles_map = db.fetch_candles_grouped(days=120)
-
-    buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-    for r in rows:
-        name = r["market_hash_name"]
-        steam_cnt = sum(1 for c in candles_map.get(name, []) if c.get("steam_price"))
-        if steam_cnt >= 45:
-            continue
-        if not r.get("csqaq_good_id") or not r.get("steam_sell_price") or float(r["steam_sell_price"]) < 5.0:
-            continue
-        supply = max(int(r.get("uuyp_sell_num") or 0), int(r.get("buff_sell_num") or 0))
-        if supply < 15:
-            continue
-        buys = [float(p) for p in (r.get("uuyp_sell_price"), r.get("buff_sell_price")) if p and float(p) > 0]
-        if not buys:
-            continue
-        best_buy = min(buys)
-        if best_buy < 5.0 or best_buy > 1500.0:
-            continue
-        ratio = calc_knife_ratio(best_buy, r["steam_sell_price"])
-        if ratio is None or ratio < 0.45 or ratio > 0.86:
-            continue
-
-        price_tier = (
-            "5-30"
-            if best_buy < 30.0
-            else ("30-100" if best_buy < 100.0 else ("100-300" if best_buy < 300.0 else "300+"))
-        )
-        ratio_tier = "actionable<=0.75" if ratio <= 0.75 else "control<=0.86"
-        buckets[(price_tier, ratio_tier)].append(
-            {
-                "name": name,
-                "category": r.get("category") or "其他饰品",
-                "vol": int(r.get("steam_volume_24h") or r.get("steam_buy_num") or 0),
-            }
-        )
-
-    # Spread each bucket by category so no single weapon family dominates
+def _round_robin_pick(buckets: dict[tuple[str, str], list[dict[str, Any]]], max_count: int) -> tuple[list[str], set[tuple[str, str]]]:
+    """Spread items across categories inside each bucket and round-robin across buckets."""
     ordered_buckets: dict[tuple[str, str], list[str]] = {}
     for b_key, cands in buckets.items():
         by_cat: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -831,44 +790,102 @@ async def enrich_history_for_backtest(limit: int = 20) -> dict[str, Any]:
         ordered_buckets[b_key] = spread_names
 
     selected: list[str] = []
-    covered_buckets: set[tuple[str, str]] = set()
+    covered: set[tuple[str, str]] = set()
     bucket_keys = sorted(ordered_buckets.keys())
-    while len(selected) < limit and bucket_keys:
+    while len(selected) < max_count and bucket_keys:
         next_keys = []
         for bk in bucket_keys:
-            if len(selected) >= limit:
+            if len(selected) >= max_count:
                 break
             if ordered_buckets[bk]:
                 selected.append(ordered_buckets[bk].pop(0))
-                covered_buckets.add(bk)
+                covered.add(bk)
             if ordered_buckets[bk]:
                 next_keys.append(bk)
         bucket_keys = next_keys
+    return selected, covered
+
+
+async def enrich_history_for_backtest(limit: int = 20) -> dict[str, Any]:
+    """Fetch 90-day CSQAQ curves using two-tier stratified sampling with 7-day fetch cooldown."""
+    csqaq_token = db.get_setting("csqaq_token", "").strip()
+    if not csqaq_token:
+        return {"ok": False, "enriched_count": 0, "message": "未配置 CSQAQ ApiToken"}
+
+    rows = db.fetch_all_items_with_snapshots()
+    candles_map = db.fetch_candles_grouped(days=120)
+    cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=7)).replace(microsecond=0).isoformat()
+
+    tier1_buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    tier2_buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+
+    for r in rows:
+        name = r["market_hash_name"]
+        fetched_at = str(r.get("history_90d_fetched_at") or "").strip()
+        if fetched_at and fetched_at >= cutoff_iso:
+            continue
+        if len(candles_map.get(name, [])) >= 60:
+            continue
+        if not r.get("csqaq_good_id") or not r.get("steam_sell_price") or float(r["steam_sell_price"]) < 5.0:
+            continue
+        supply = max(int(r.get("uuyp_sell_num") or 0), int(r.get("buff_sell_num") or 0))
+        if supply < 5:
+            continue
+        buys = [float(p) for p in (r.get("uuyp_sell_price"), r.get("buff_sell_price")) if p and float(p) > 0]
+        if not buys:
+            continue
+        best_buy = min(buys)
+        if best_buy < 5.0 or best_buy > 1500.0:
+            continue
+        ratio = calc_knife_ratio(best_buy, r["steam_sell_price"])
+        if ratio is None or ratio < 0.45 or ratio > 0.95:
+            continue
+
+        price_tier = (
+            "5-30"
+            if best_buy < 30.0
+            else ("30-100" if best_buy < 100.0 else ("100-300" if best_buy < 300.0 else "300+"))
+        )
+        cand = {
+            "name": name,
+            "category": r.get("category") or "其他饰品",
+            "vol": int(r.get("steam_volume_24h") or r.get("steam_buy_num") or 0),
+        }
+        if supply >= 15 and ratio <= 0.86:
+            ratio_tier = "actionable<=0.75" if ratio <= 0.75 else "control<=0.86"
+            tier1_buckets[(price_tier, ratio_tier)].append(cand)
+        else:
+            tier2_buckets[(price_tier, "fallback")].append(cand)
+
+    selected, covered_buckets = _round_robin_pick(tier1_buckets, limit)
+    if len(selected) < limit:
+        extra, extra_buckets = _round_robin_pick(tier2_buckets, limit - len(selected))
+        selected.extend(extra)
+        covered_buckets |= extra_buckets
 
     enriched = 0
+    enriched_names: list[str] = []
     for name in selected:
         try:
             ok = await enrich_item_history_only(name, days=90)
             if ok:
                 enriched += 1
+                enriched_names.append(name)
         except Exception:
             continue
 
-    updated_candles = db.fetch_candles_grouped(days=120)
-    total_history_items = sum(
-        1 for cs in updated_candles.values() if sum(1 for c in cs if c.get("steam_price")) >= 15
-    )
-    deep_history_items = sum(
-        1 for cs in updated_candles.values() if sum(1 for c in cs if c.get("steam_price")) >= 45
-    )
+    total_history_items = db.count_deep_history_items(min_steam_days=15)
+    deep_history_items = db.count_deep_history_items(min_steam_days=30)
     return {
         "ok": True,
         "enriched_count": enriched,
+        "attempted_count": len(selected),
+        "enriched_items": enriched_names,
         "total_history_items": total_history_items,
         "deep_history_items": deep_history_items,
         "buckets_covered": len(covered_buckets),
         "message": (
-            f"已按价格/品类/折扣分层新拉取 {enriched} 件真实 90 日曲线"
-            f"（累计 ≥15天 {total_history_items} 件 · 深度 ≥45天 {deep_history_items} 件）"
+            f"已按分层新拉取 {enriched} 件真实 90 日曲线"
+            f"（深度 ≥30天 {deep_history_items} 件 · ≥15天 {total_history_items} 件）"
         ),
     }
