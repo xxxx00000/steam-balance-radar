@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import math
+from functools import lru_cache
 from urllib.parse import quote
 
 
@@ -14,9 +14,38 @@ def calc_buyer_price_cents(seller_net_cents: int) -> tuple[int, int, int]:
     """
     if seller_net_cents <= 0:
         return 0, 0, 0
-    steam_fee = max(1, math.floor(seller_net_cents * 0.05))
-    game_fee = max(1, math.floor(seller_net_cents * 0.10))
+    steam_fee = max(1, seller_net_cents // 20)
+    game_fee = max(1, seller_net_cents // 10)
     return seller_net_cents + steam_fee + game_fee, steam_fee, game_fee
+
+
+@lru_cache(maxsize=65536)
+def _invert_buyer_cents(buyer_cents: int) -> tuple[int, int, int, int]:
+    """Find largest seller_net_cents whose total buyer_cents <= target via bracketed O(1) search."""
+    if buyer_cents <= 2:
+        return 0, 0, 0, 0
+    approx = max(1, (buyer_cents * 100) // 115)
+    lo = max(1, approx - 4)
+    hi = min(buyer_cents - 2, approx + 4)
+    if calc_buyer_price_cents(lo)[0] > buyer_cents:
+        lo = 1
+    if calc_buyer_price_cents(hi)[0] <= buyer_cents:
+        hi = buyer_cents - 2
+
+    best_net = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        total, _, _ = calc_buyer_price_cents(mid)
+        if total <= buyer_cents:
+            best_net = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+
+    if best_net <= 0:
+        return 0, 0, 0, 0
+    total_cents, steam_fee_cents, game_fee_cents = calc_buyer_price_cents(best_net)
+    return best_net, total_cents, steam_fee_cents, game_fee_cents
 
 
 def calc_steam_net_proceeds(buyer_price: float) -> dict[str, float]:
@@ -31,26 +60,7 @@ def calc_steam_net_proceeds(buyer_price: float) -> dict[str, float]:
         }
 
     buyer_cents = int(round(buyer_price * 100))
-    if buyer_cents <= 2:
-        return {
-            "buyer_price": round(buyer_cents / 100.0, 2),
-            "net_proceeds": 0.0,
-            "steam_fee": 0.0,
-            "game_fee": 0.0,
-            "effective_fee_rate": 1.0,
-        }
-
-    lo, hi = 1, buyer_cents - 2
-    best_net = 0
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        total, _, _ = calc_buyer_price_cents(mid)
-        if total <= buyer_cents:
-            best_net = mid
-            lo = mid + 1
-        else:
-            hi = mid - 1
-
+    best_net, total_cents, steam_fee_cents, game_fee_cents = _invert_buyer_cents(buyer_cents)
     if best_net <= 0:
         return {
             "buyer_price": round(buyer_cents / 100.0, 2),
@@ -59,8 +69,6 @@ def calc_steam_net_proceeds(buyer_price: float) -> dict[str, float]:
             "game_fee": 0.0,
             "effective_fee_rate": 1.0,
         }
-
-    total_cents, steam_fee_cents, game_fee_cents = calc_buyer_price_cents(best_net)
     remainder_cents = max(0, buyer_cents - total_cents)
     total_fee_cents = steam_fee_cents + game_fee_cents + remainder_cents
     net_yuan = round(best_net / 100.0, 2)

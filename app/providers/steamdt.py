@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 
-from app.providers.base import BaseProvider, MarketItemQuote
+from app.providers.base import BaseProvider, HistoryPoint, MarketItemQuote
 from app.providers.catalog import CURATED_CATALOG
 
 
@@ -120,6 +121,7 @@ class SteamDTProvider(BaseProvider):
                 steam_sell_count = sell_num or 0
                 steam_buy_count = buy_num or 0
                 quote.steam_buy_num = buy_num
+                quote.steam_sell_num = sell_num
             elif "YOUPIN" in plat or "UUYP" in plat or "悠悠" in plat:
                 quote.uuyp_id = item_id or quote.uuyp_id
                 quote.uuyp_sell_price = sell_price
@@ -137,9 +139,9 @@ class SteamDTProvider(BaseProvider):
                 quote.eco_sell_price = sell_price
                 quote.eco_sell_num = sell_num
 
-        # Estimate Steam liquidity when only order book counts are returned by SteamDT batch
-        if steam_buy_count > 0 or steam_sell_count > 0:
-            quote.steam_volume_24h = max(steam_buy_count, min(500, steam_sell_count // 3))
+        # Never fabricate daily sales volume from listing/buy-order counts.
+        quote.steam_turnover_24h = None
+        quote.steam_volume_24h = 0
 
         return quote
 
@@ -161,6 +163,179 @@ class SteamDTProvider(BaseProvider):
         except Exception:
             return None
         return None
+
+    async def fetch_avg_prices_parsed(self, market_hash_name: str) -> dict[str, float | None]:
+        """Return normalized 7-day transaction avg prices across STEAM/BUFF/YOUPIN/C5."""
+        raw = await self.fetch_avg_price(market_hash_name)
+        out: dict[str, float | None] = {
+            "steam_avg_7d": None,
+            "buff_avg_7d": None,
+            "uuyp_avg_7d": None,
+            "c5_avg_7d": None,
+        }
+        if not isinstance(raw, dict):
+            return out
+        for row in raw.get("dataList") or []:
+            if not isinstance(row, dict):
+                continue
+            plat = str(row.get("platform") or "").upper()
+            val = _to_float(row.get("avgPrice"))
+            if val is None:
+                continue
+            if "STEAM" in plat:
+                out["steam_avg_7d"] = val
+            elif "BUFF" in plat:
+                out["buff_avg_7d"] = val
+            elif "YOUPIN" in plat or "UUYP" in plat:
+                out["uuyp_avg_7d"] = val
+            elif "C5" in plat:
+                out["c5_avg_7d"] = val
+        return out
+
+    async def fetch_single_quote(
+        self,
+        market_hash_name: str,
+        name_cn: str = "",
+        category: str = "",
+        rarity: str = "",
+    ) -> MarketItemQuote | None:
+        """Fetch live multi-platform quote for one item (60 req/min, no batch cooldown)."""
+        if not self.api_key or not market_hash_name:
+            return None
+        try:
+            async with httpx.AsyncClient(base_url=self.BASE_URL, timeout=12.0) as client:
+                resp = await client.get(
+                    "/open/cs2/v1/price/single",
+                    headers=self._headers(),
+                    params={"marketHashName": market_hash_name},
+                )
+            resp.raise_for_status()
+            payload = resp.json()
+            if payload.get("success") is False:
+                return None
+            plats = payload.get("data") or []
+            if not isinstance(plats, list) or not plats:
+                return None
+            return self.parse_platform_list(
+                hash_name=market_hash_name,
+                name_cn=name_cn or market_hash_name,
+                category=category,
+                rarity=rarity,
+                platforms=plats,
+            )
+        except Exception:
+            return None
+
+    async def _fetch_kline_platform(
+        self,
+        client: httpx.AsyncClient,
+        market_hash_name: str,
+        platform: str,
+        days: int,
+    ) -> dict[str, tuple[float | None, float | None, float | None]]:
+        """Fetch daily OHLC klines [ts, open, close, high, low] for one platform."""
+        try:
+            resp = await client.post(
+                "/open/cs2/item/v1/kline",
+                headers=self._headers(),
+                json={"marketHashName": market_hash_name, "type": 2, "platform": platform},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if payload.get("success") is not True:
+                return {}
+            arr = payload.get("data") or []
+        except Exception:
+            return {}
+        by_date: dict[str, tuple[float | None, float | None, float | None]] = {}
+        for row in arr[-max(days + 5, 120) :]:
+            if not isinstance(row, list) or len(row) < 5:
+                continue
+            try:
+                ts_num = float(row[0])
+                if ts_num > 1e12:
+                    ts_num /= 1000.0
+                d_str = datetime.fromtimestamp(ts_num, tz=timezone.utc).date().isoformat()
+                close_p = _to_float(row[2])
+                high_p = _to_float(row[3])
+                low_p = _to_float(row[4])
+                if close_p is not None:
+                    by_date[d_str] = (close_p, high_p, low_p)
+            except (TypeError, ValueError):
+                continue
+        return by_date
+
+    async def fetch_item_klines_multi(self, market_hash_name: str, days: int = 120) -> list[HistoryPoint]:
+        """Fetch continuous gap-free daily OHLC klines for STEAM + YOUPIN + BUFF + C5."""
+        if not self.api_key or not market_hash_name:
+            return []
+        async with httpx.AsyncClient(base_url=self.BASE_URL, timeout=14.0) as client:
+            steam_map = await self._fetch_kline_platform(client, market_hash_name, "STEAM", days)
+            uuyp_map = await self._fetch_kline_platform(client, market_hash_name, "YOUPIN", days)
+            buff_map = await self._fetch_kline_platform(client, market_hash_name, "BUFF", days)
+            c5_map = await self._fetch_kline_platform(client, market_hash_name, "C5", days)
+        all_dates = sorted(set(steam_map) | set(uuyp_map) | set(buff_map) | set(c5_map))[-days:]
+        points: list[HistoryPoint] = []
+        for d in all_dates:
+            s_c, s_h, s_l = steam_map.get(d, (None, None, None))
+            u_c = uuyp_map.get(d, (None, None, None))[0]
+            b_c = buff_map.get(d, (None, None, None))[0]
+            c5_c = c5_map.get(d, (None, None, None))[0]
+            points.append(
+                HistoryPoint(
+                    candle_date=d,
+                    steam_price=s_c,
+                    steam_high=s_h,
+                    steam_low=s_l,
+                    uuyp_price=u_c,
+                    buff_price=b_c,
+                    c5_price=c5_c,
+                    volume=None,
+                )
+            )
+        return points
+
+    async def fetch_broad_market_overview(self) -> dict[str, Any] | None:
+        """Fetch SteamDT broad CS2 market index and compute 1d/7d/14d trajectory."""
+        if not self.api_key:
+            return None
+        try:
+            async with httpx.AsyncClient(base_url=self.BASE_URL, timeout=10.0) as client:
+                r_idx = await client.get("/open/cs2/broad/v1/index", headers=self._headers())
+                r_kl = await client.post("/open/cs2/broad/v1/kline", headers=self._headers(), json={"type": 1})
+            idx_data = (r_idx.json().get("data") or {}) if r_idx.status_code == 200 else {}
+            kl_data = (r_kl.json().get("data") or []) if r_kl.status_code == 200 else []
+            by_day: dict[str, float] = {}
+            for row in kl_data:
+                if isinstance(row, list) and len(row) >= 3:
+                    ts = float(row[0])
+                    if ts > 1e12:
+                        ts /= 1000.0
+                    d_str = datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
+                    val = _to_float(row[2])
+                    if val:
+                        by_day[d_str] = val
+            days = sorted(by_day)
+            broad_index = _to_float(idx_data.get("broadMarketIndex")) or (by_day[days[-1]] if days else None)
+            chg_1d = None
+            if idx_data.get("diffYesterdayRatio") is not None:
+                chg_1d = round(float(idx_data["diffYesterdayRatio"]), 2)
+            chg_7d = None
+            chg_14d = None
+            if broad_index and len(days) >= 8 and by_day[days[-8]] > 0:
+                chg_7d = round((broad_index - by_day[days[-8]]) / by_day[days[-8]] * 100.0, 2)
+            if broad_index and len(days) >= 15 and by_day[days[-15]] > 0:
+                chg_14d = round((broad_index - by_day[days[-15]]) / by_day[days[-15]] * 100.0, 2)
+            if broad_index is None:
+                return None
+            return {
+                "broad_index": broad_index,
+                "chg_1d_pct": chg_1d,
+                "chg_7d_pct": chg_7d,
+                "chg_14d_pct": chg_14d,
+            }
+        except Exception:
+            return None
 
     async def fetch_quotes(
         self,

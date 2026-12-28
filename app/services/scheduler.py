@@ -135,7 +135,7 @@ def needs_history_enrich() -> bool:
         return False
     if settings.get("history_auto_enrich", "true") != "true":
         return False
-    if not settings.get("csqaq_token", "").strip():
+    if not settings.get("csqaq_token", "").strip() and not settings.get("steamdt_api_key", "").strip():
         return False
     if needs_autofill():
         return False
@@ -143,7 +143,10 @@ def needs_history_enrich() -> bool:
         target = max(50, min(1000, int(settings.get("history_target_items", "300") or 300)))
     except ValueError:
         target = 300
-    return db.count_deep_history_items(min_steam_days=30) < target
+    has_sdt = bool(settings.get("steamdt_api_key", "").strip())
+    return db.count_deep_history_items(min_steam_days=30) < target or (
+        has_sdt and db.count_items_with_avg7d() < min(target, db.count_items())
+    )
 
 
 async def run_history_enrich_step(batch_size: int = HISTORY_ENRICH_BATCH_SIZE) -> dict[str, Any]:

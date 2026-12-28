@@ -5,13 +5,23 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 import hashlib
+import heapq
 import statistics
 from typing import Any
 
 from app import db
 from app.providers.manager import enrich_item_history_only
 from app.providers.steam_market import fetch_price_overview
-from app.services.scoring import GOAL_TO_STRATEGY, build_smart_picks, score_item
+from app.services.scoring import (
+    GOAL_TO_STRATEGY,
+    _passes_v3_gates,
+    _plain_advice_text,
+    build_smart_picks,
+    compute_clearing_sell_price,
+    compute_market_regime_series,
+    latest_market_regime,
+    score_item,
+)
 from app.services.steam_fee import calc_knife_ratio, calc_steam_net_proceeds
 
 
@@ -84,6 +94,68 @@ def evaluate_case_outcome(
     }
 
 
+def _snapshot_clearing_price(snap: dict[str, Any] | None) -> float | None:
+    """Compute realistic clearing sell price from a DB snapshot row."""
+    if not snap or not snap.get("steam_sell_price"):
+        return None
+    steam_sell = float(snap["steam_sell_price"])
+    steam_buy = float(snap["steam_buy_price"]) if snap.get("steam_buy_price") else None
+    tp_depth = (
+        int(snap.get("uuyp_sell_num") or 0)
+        + int(snap.get("buff_sell_num") or 0)
+        + int(snap.get("c5_sell_num") or 0)
+    )
+    steam_sell_num = int(snap["steam_sell_num"]) if snap.get("steam_sell_num") is not None else None
+    median_p = float(snap["steam_median_price"]) if snap.get("steam_median_price") else None
+    return compute_clearing_sell_price(
+        steam_sell=steam_sell,
+        steam_buy=steam_buy,
+        tp_depth=tp_depth if tp_depth > 0 else None,
+        steam_sell_num=steam_sell_num,
+        steam_median_price=median_p,
+    ) or steam_sell
+
+
+def _case_target_max_ratio(case: dict[str, Any]) -> float:
+    """Resolve the target discount threshold recorded when a test case was captured."""
+    raw = case.get("target_max_ratio")
+    if raw is not None:
+        try:
+            val = float(raw)
+            if 0.40 <= val <= 1.0:
+                return round(val, 4)
+        except (TypeError, ValueError):
+            pass
+    pred = case.get("predicted_ratio")
+    if pred is not None:
+        try:
+            pred_f = float(pred)
+            if pred_f > 0.75:
+                return round(min(0.95, pred_f + 0.01), 2)
+        except (TypeError, ValueError):
+            pass
+    return 0.75
+
+
+def _is_polluted_volume(vol: Any, row: dict[str, Any]) -> bool:
+    if vol is None:
+        return False
+    try:
+        v_int = int(vol)
+    except (TypeError, ValueError):
+        return False
+    buy_num = row.get("steam_buy_num")
+    sell_num = row.get("steam_sell_num")
+    if buy_num is None:
+        return False
+    try:
+        b_int = int(buy_num)
+        s_int = int(sell_num or 0)
+    except (TypeError, ValueError):
+        return False
+    return v_int == b_int and b_int > s_int * 3
+
+
 def create_single_test_case(
     market_hash_name: str,
     buy_platform: str | None = None,
@@ -91,31 +163,27 @@ def create_single_test_case(
     quantity: int = 1,
     hold_days: int = 7,
     goal: str = "safe",
+    max_ratio: float = 0.78,
     note: str = "",
 ) -> dict[str, Any]:
-    """Create a 7-day validation test case using conservative 7d sell-price prediction."""
+    """Create a 7-day validation test case using V3 clearing-price prediction & target tier."""
     row = db.fetch_item_detail(market_hash_name)
     if row is None:
         raise ValueError(f"未找到饰品: {market_hash_name}")
 
-    candles = db.fetch_item_candles(market_hash_name, days=30)
+    candles = db.fetch_item_candles(market_hash_name, days=60)
     strategy = GOAL_TO_STRATEGY.get(goal, "balanced")
     scored = score_item(row, row, candles, strategy=strategy, platform_filter=buy_platform or "best")
 
     plat = buy_platform or scored.get("best_platform") or "uuyp"
-    unit_buy = buy_price or scored.get("best_buy_price") or scored.get("steam_sell_price")
+    unit_buy = buy_price or scored.get("best_buy_price") or scored.get("clearing_sell_price") or scored.get("steam_sell_price")
     if not unit_buy or unit_buy <= 0:
         raise ValueError(f"饰品 {market_hash_name} 缺少有效买入价格")
 
-    target_steam = scored.get("predicted_steam_sell_7d") or scored.get("steam_sell_price")
-    target_net = scored.get("predicted_steam_net_7d") or scored.get("steam_net_sell")
-    pred_ratio = calc_knife_ratio(float(unit_buy), target_steam) if target_steam else scored.get("ratio_sell")
-
-    verdict = (
-        "高风险慎买"
-        if scored.get("risk_level") == "high"
-        else ("极品划算" if (pred_ratio or 9) <= 0.72 and scored.get("risk_level") == "low" else ("强烈推荐" if (pred_ratio or 9) <= 0.75 else "稳妥备选"))
-    )
+    target_steam = scored.get("predicted_steam_sell_7d") or scored.get("clearing_sell_price") or scored.get("steam_sell_price")
+    target_net = scored.get("predicted_steam_net_7d") or scored.get("clearing_net_sell") or scored.get("steam_net_sell")
+    pred_ratio = calc_knife_ratio(float(unit_buy), target_steam) if target_steam else (scored.get("ratio_clearing") or scored.get("ratio_sell"))
+    verdict, _, _ = _plain_advice_text(scored)
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
     settle_dt = now + timedelta(days=max(0, int(hold_days)))
@@ -133,6 +201,7 @@ def create_single_test_case(
             "predicted_score": scored.get("total_score"),
             "predicted_verdict": verdict,
             "strategy_goal": goal,
+            "target_max_ratio": round(float(max_ratio), 4),
             "hold_days": max(0, int(hold_days)),
             "created_at": now.isoformat(),
             "settle_at": settle_dt.isoformat(),
@@ -153,9 +222,10 @@ def capture_top_recommendations_as_cases(
     """Snapshot qualifying TOP N recommended items (<= max_ratio) into 7-day validation test cases."""
     strategy = GOAL_TO_STRATEGY.get(goal, "balanced")
     rows = db.fetch_all_items_with_snapshots()
-    candles_map = db.fetch_candles_grouped(days=30)
+    candles_map = db.fetch_candles_grouped(days=60)
+    mkt_regime = latest_market_regime(candles_map)
     scored = [
-        score_item(r, r, candles_map.get(r["market_hash_name"], []), strategy=strategy, platform_filter=platform)
+        score_item(r, r, candles_map.get(r["market_hash_name"], []), strategy=strategy, platform_filter=platform, market_regime=mkt_regime)
         for r in rows
     ]
     smart = build_smart_picks(
@@ -186,6 +256,7 @@ def capture_top_recommendations_as_cases(
                 "predicted_score": pick.get("total_score"),
                 "predicted_verdict": pick.get("verdict") or "",
                 "strategy_goal": goal,
+                "target_max_ratio": round(float(max_ratio), 4),
                 "hold_days": max(0, int(hold_days)),
                 "created_at": now.isoformat(),
                 "settle_at": settle_dt.isoformat(),
@@ -212,18 +283,36 @@ async def settle_test_case(
     if exit_price is None and verify_live_steam:
         overview = await fetch_price_overview(case["market_hash_name"])
         if overview.get("ok") and overview.get("lowest_price"):
-            exit_price = float(overview["lowest_price"])
+            lowest_p = float(overview["lowest_price"])
+            median_p = float(overview["median_price"]) if overview.get("median_price") else None
+            exit_price = min(lowest_p, median_p) if (median_p and median_p > 0) else lowest_p
             settle_source = "steam_live"
             db.update_snapshot_steam_price(
                 case["market_hash_name"],
-                exit_price,
+                lowest_p,
                 overview.get("volume"),
+                steam_median_price=median_p,
             )
+        else:
+            sdt_key = db.get_setting("steamdt_api_key", "").strip()
+            if sdt_key:
+                from app.providers.steamdt import SteamDTProvider
+                try:
+                    sdt = SteamDTProvider(sdt_key)
+                    q = await sdt.fetch_single_quote(case["market_hash_name"])
+                    avg_m = await sdt.fetch_avg_prices_parsed(case["market_hash_name"])
+                    if q and q.steam_sell_price:
+                        a7 = avg_m.get("steam_avg_7d")
+                        exit_price = min(q.steam_sell_price, a7) if (a7 and a7 > 0) else q.steam_sell_price
+                        settle_source = "steamdt_live"
+                except Exception:
+                    pass
 
     if exit_price is None:
         detail = db.fetch_item_detail(case["market_hash_name"])
-        if detail and detail.get("steam_sell_price"):
-            exit_price = float(detail["steam_sell_price"])
+        clearing_p = _snapshot_clearing_price(detail)
+        if clearing_p:
+            exit_price = clearing_p
             settle_source = detail.get("source") or "snapshot"
 
     if exit_price is None or exit_price <= 0:
@@ -234,6 +323,7 @@ async def settle_test_case(
         predicted_ratio=case.get("predicted_ratio"),
         actual_steam_price=exit_price,
         target_steam_price=case.get("target_steam_price"),
+        max_success_ratio=_case_target_max_ratio(case),
     )
     updated = db.update_test_case(
         case_id,
@@ -289,12 +379,14 @@ def build_test_cases_view() -> dict[str, Any]:
             due_count += 1
 
         snap = snapshots.get(c["market_hash_name"])
-        cur_steam = float(snap["steam_sell_price"]) if snap and snap.get("steam_sell_price") else None
+        cur_steam = _snapshot_clearing_price(snap)
+        case_mr = _case_target_max_ratio(c)
         preview = evaluate_case_outcome(
             buy_price=float(c["buy_price"]),
             predicted_ratio=c.get("predicted_ratio"),
             actual_steam_price=cur_steam,
             target_steam_price=c.get("target_steam_price"),
+            max_success_ratio=case_mr,
         )
         settled_err_pct: float | None = None
         if c["status"] == "settled" and c.get("actual_steam_sell_price") and c.get("target_steam_price"):
@@ -369,6 +461,8 @@ def _summarize_cohort(trades: list[dict[str, Any]]) -> dict[str, Any]:
             "loss_over_080_rate_pct": None,
             "heavy_loss_over_085_rate_pct": None,
             "principal_loss_rate_pct": None,
+            "instant_buy_principal_loss_rate_pct": None,
+            "ask_success_rate_pct": None,
         }
     wins = sum(1 for t in trades if t["is_success"])
     low_slip = sum(1 for t in trades if t.get("is_low_slippage"))
@@ -380,10 +474,13 @@ def _summarize_cohort(trades: list[dict[str, Any]]) -> dict[str, Any]:
     avg_act = round(statistics.mean(acts), 4)
     med_act = round(statistics.median(acts), 4)
     n = len(trades)
+    instant_ratios = [t["instant_buy_ratio"] for t in trades if t.get("instant_buy_ratio") is not None]
+    ask_wins = [t for t in trades if t.get("ask_is_success") is not None]
     return {
         "count": n,
         "success_count": wins,
         "success_rate_pct": round((wins / n) * 100.0, 1),
+        "ask_success_rate_pct": round((sum(1 for t in ask_wins if t["ask_is_success"]) / len(ask_wins)) * 100.0, 1) if ask_wins else None,
         "low_slippage_rate_pct": round((low_slip / n) * 100.0, 1),
         "avg_predicted_ratio": round(statistics.mean(preds), 4),
         "avg_actual_ratio": avg_act,
@@ -397,6 +494,7 @@ def _summarize_cohort(trades: list[dict[str, Any]]) -> dict[str, Any]:
         "loss_over_080_rate_pct": round((sum(1 for a in acts if a > 0.80) / n) * 100.0, 1),
         "heavy_loss_over_085_rate_pct": round((sum(1 for a in acts if a > 0.85) / n) * 100.0, 1),
         "principal_loss_rate_pct": round((sum(1 for a in acts if a >= 1.00) / n) * 100.0, 1),
+        "instant_buy_principal_loss_rate_pct": round((sum(1 for r in instant_ratios if r >= 1.00) / len(instant_ratios)) * 100.0, 1) if instant_ratios else None,
     }
 
 
@@ -413,6 +511,7 @@ def run_historical_backtest(
     strategy = GOAL_TO_STRATEGY.get(goal, "balanced")
     rows = db.fetch_all_items_with_snapshots()
     candles_map = db.fetch_candles_grouped(days=120)
+    mkt_s_chg5, mkt_u_chg7 = compute_market_regime_series(candles_map)
 
     all_trades: list[dict[str, Any]] = []
     items_tested = 0
@@ -420,8 +519,10 @@ def run_historical_backtest(
     for row in rows:
         name = row["market_hash_name"]
         candles = candles_map.get(name, [])
+        candles_sorted = sorted(candles, key=lambda c: str(c.get("candle_date") or ""))
+        candle_dates = [str(c.get("candle_date") or "") for c in candles_sorted]
         steam_candles = [
-            c for c in candles
+            c for c in candles_sorted
             if c.get("steam_price") is not None and float(c["steam_price"]) > 0
         ]
         if len(steam_candles) < hold_days + 6:
@@ -436,16 +537,25 @@ def run_historical_backtest(
 
         cur_sell = row.get("steam_sell_price")
         cur_buy = row.get("steam_buy_price")
+        obs_buy_ratio: float | None = None
         if cur_sell and cur_buy and 0 < float(cur_buy) <= float(cur_sell):
             obs_buy_ratio = max(0.45, min(0.99, float(cur_buy) / float(cur_sell)))
-        else:
-            obs_buy_ratio = 0.90
+
+        tp_depth = (
+            int(row.get("uuyp_sell_num") or 0)
+            + int(row.get("buff_sell_num") or 0)
+            + int(row.get("c5_sell_num") or 0)
+        )
 
         item_had_trade = False
+        c_ptr = 0
         for idx in range(6, len(steam_candles)):
             entry = steam_candles[idx]
+            entry_date_str = str(entry["candle_date"])
+            while c_ptr < len(candle_dates) and candle_dates[c_ptr] <= entry_date_str:
+                c_ptr += 1
             try:
-                d_entry = date.fromisoformat(str(entry["candle_date"]))
+                d_entry = date.fromisoformat(entry_date_str)
             except ValueError:
                 continue
 
@@ -467,6 +577,7 @@ def run_historical_backtest(
                 "uuyp": entry.get("uuyp_price"),
                 "eco": entry.get("eco_price"),
                 "buff": entry.get("buff_price"),
+                "c5": entry.get("c5_price"),
             }
             valid_plats = {k: float(v) for k, v in plat_candidates.items() if v is not None and float(v) > 0}
             if not valid_plats:
@@ -474,27 +585,98 @@ def run_historical_backtest(
 
             best_plat = min(valid_plats, key=lambda k: valid_plats[k])
             buy_price = valid_plats[best_plat]
+            pit_candles = candles_sorted[:c_ptr]
+            recent7_ohlc = [
+                float(c["steam_price"])
+                for c in pit_candles[-7:]
+                if c.get("steam_low") is not None
+                and float(c["steam_low"]) > 0
+                and c.get("steam_price") is not None
+                and float(c["steam_price"]) > 0
+            ]
+            pit_steam_avg_7d = round(sum(recent7_ohlc) / len(recent7_ohlc), 2) if len(recent7_ohlc) >= 5 else None
+            snap_ssn = int(row["steam_sell_num"]) if row.get("steam_sell_num") is not None else None
+            entry_raw_vol = entry.get("volume")
+            if (
+                entry.get("source") != "snapshot"
+                and entry_raw_vol is not None
+                and int(entry_raw_vol) > 0
+                and not _is_polluted_volume(entry_raw_vol, row)
+            ):
+                pit_steam_sell_num = int(entry_raw_vol)
+            else:
+                pit_steam_sell_num = snap_ssn
 
             pit_snapshot = {
                 **row,
                 "steam_sell_price": float(entry_steam),
-                "steam_buy_price": round(float(entry_steam) * obs_buy_ratio, 2),
-                "steam_volume_24h": entry.get("volume") or row.get("steam_volume_24h") or 120,
-                "uuyp_sell_price": plat_candidates["uuyp"] if plat_candidates["uuyp"] else buy_price,
+                "steam_buy_price": round(float(entry_steam) * obs_buy_ratio, 2) if obs_buy_ratio else None,
+                "steam_sell_num": pit_steam_sell_num,
+                "steam_volume_24h": entry_raw_vol or row.get("steam_volume_24h") or 120,
+                "steam_avg_7d": pit_steam_avg_7d,
+                "buff_avg_7d": None,
+                "uuyp_avg_7d": None,
+                "c5_avg_7d": None,
+                "avg_7d_updated_at": None,
+                "steam_turnover_24h": None,
+                "steam_live_volume_24h": None,
+                "steam_median_price": None,
+                "steam_buy_updated_at": None,
+                "steam_price_updated_at": None,
+                "uuyp_updated_at": None,
+                "buff_updated_at": None,
+                "c5_updated_at": None,
+                "steam_verified_at": None,
+                "steam_price_source": None,
+                "uuyp_sell_price": plat_candidates["uuyp"],
                 "eco_sell_price": plat_candidates["eco"],
                 "buff_sell_price": plat_candidates["buff"],
-                "c5_sell_price": None,
+                "c5_sell_price": plat_candidates["c5"],
+                "change_1d_hint": None,
+                "change_7d_hint": None,
+                "change_30d_hint": None,
             }
-            scored = score_item(row, pit_snapshot, steam_candles[: idx + 1], strategy=strategy, platform_filter="best")
-            pred_steam = scored.get("predicted_steam_sell_7d") or scored.get("steam_sell_price")
-            pred_ratio = scored.get("predicted_ratio_7d") or scored.get("ratio_sell")
+            scored = score_item(
+                row,
+                pit_snapshot,
+                pit_candles or steam_candles[: idx + 1],
+                strategy=strategy,
+                platform_filter="best",
+                include_links=False,
+                market_regime=(mkt_s_chg5.get(entry_date_str, 0.0), mkt_u_chg7.get(entry_date_str, 0.0)),
+            )
+            pred_steam = scored.get("predicted_clearing_7d") or scored.get("predicted_steam_sell_7d") or scored.get("clearing_sell_price") or scored.get("steam_sell_price")
+            pred_ratio = scored.get("predicted_ratio_7d") or scored.get("ratio_clearing") or scored.get("ratio_sell")
             if pred_ratio is None:
                 continue
+
+            exit_ask = float(exit_steam)
+            exit_bid = round(exit_ask * obs_buy_ratio, 2) if obs_buy_ratio else None
+            exit_raw_vol = exit_c.get("volume")
+            if (
+                exit_c.get("source") != "snapshot"
+                and exit_raw_vol is not None
+                and int(exit_raw_vol) > 0
+                and not _is_polluted_volume(exit_raw_vol, row)
+            ):
+                exit_steam_sell_num = int(exit_raw_vol)
+            else:
+                exit_steam_sell_num = snap_ssn
+            exit_low = exit_c.get("steam_low")
+            if exit_bid is None and exit_low is not None and float(exit_low) > 0:
+                exit_clearing = round(min(exit_ask, float(exit_low)), 2)
+            else:
+                exit_clearing = compute_clearing_sell_price(
+                    steam_sell=exit_ask,
+                    steam_buy=exit_bid,
+                    tp_depth=tp_depth if tp_depth > 0 else None,
+                    steam_sell_num=exit_steam_sell_num,
+                ) or exit_ask
 
             outcome = evaluate_case_outcome(
                 buy_price=buy_price,
                 predicted_ratio=pred_ratio,
-                actual_steam_price=float(exit_steam),
+                actual_steam_price=float(exit_clearing),
                 target_steam_price=pred_steam,
                 max_success_ratio=max_success_ratio,
                 max_drift=max_drift,
@@ -502,28 +684,36 @@ def run_historical_backtest(
             )
             if outcome["actual_ratio"] is None:
                 continue
+            ask_outcome = evaluate_case_outcome(
+                buy_price=buy_price,
+                predicted_ratio=pred_ratio,
+                actual_steam_price=exit_ask,
+                target_steam_price=pred_steam,
+                max_success_ratio=max_success_ratio,
+                max_drift=max_drift,
+                max_price_drop_pct=max_price_drop_pct,
+            )
+            instant_buy_ratio = calc_knife_ratio(buy_price, exit_bid) if exit_bid else None
 
             if outcome["is_success"]:
                 failure_reason = ""
             elif outcome["sell_price_error_pct"] is not None and outcome["sell_price_error_pct"] < -max_price_drop_pct:
-                failure_reason = "7日价格跌幅超5%"
+                failure_reason = "7日可成交价跌幅超5%"
             elif outcome["actual_ratio"] > max_success_ratio and (
                 outcome["ratio_drift"] is None or outcome["ratio_drift"] <= max_drift
             ):
-                failure_reason = "贴边买入微跌破0.75"
+                failure_reason = f"贴边买入微跌破{max_success_ratio:.2f}"
             elif outcome["ratio_drift"] is not None and outcome["ratio_drift"] > max_drift:
                 failure_reason = "实际滑点超+0.03"
             else:
                 failure_reason = "折扣超标"
 
             item_had_trade = True
-            score_floor = 62.0 if goal == "cheap" else 68.0
-            is_recommended = (
-                buy_price >= 5.0
-                and scored["risk_level"] != "high"
-                and float(scored.get("ratio_sell") or 9.0) <= max_success_ratio
-                and (goal == "cheap" or float(pred_ratio) <= max_success_ratio)
-                and scored["total_score"] >= score_floor
+            is_recommended = _passes_v3_gates(
+                scored,
+                goal=goal,
+                max_ratio=max_success_ratio,
+                eff_min_price=5.0,
             )
             all_trades.append(
                 {
@@ -536,17 +726,22 @@ def run_historical_backtest(
                     "entry_steam_price": round(float(entry_steam), 2),
                     "predicted_steam_price": round(float(pred_steam or entry_steam), 2),
                     "exit_steam_price": outcome["actual_steam_sell_price"],
+                    "exit_steam_ask_price": round(exit_ask, 2),
                     "sell_price_error_pct": outcome["sell_price_error_pct"],
                     "abs_sell_price_error_pct": outcome["abs_sell_price_error_pct"],
                     "predicted_ratio": pred_ratio,
                     "actual_ratio": outcome["actual_ratio"],
+                    "actual_ask_ratio": ask_outcome["actual_ratio"],
+                    "instant_buy_ratio": instant_buy_ratio,
                     "actual_zhe": round(outcome["actual_ratio"] * 10.0, 2),
                     "ratio_drift": outcome["ratio_drift"],
                     "is_low_slippage": outcome["is_low_slippage"],
+                    "liquidity_tier": scored.get("liquidity_tier", "D"),
                     "total_score": scored["total_score"],
                     "risk_level": scored["risk_level"],
                     "is_recommended": is_recommended,
                     "is_success": outcome["is_success"],
+                    "ask_is_success": ask_outcome["is_success"],
                     "failure_reason": failure_reason,
                 }
             )
@@ -727,9 +922,13 @@ def run_historical_backtest(
         "all": all_trades,
     }
     clean_filter = cohort_filter if cohort_filter in filter_pools else "recommended"
-    pool = filter_pools[clean_filter]
     safe_limit = max(10, min(300, int(sample_limit)))
-    samples = sorted(pool, key=lambda x: (x["entry_date"], x["total_score"]), reverse=True)[:safe_limit]
+    counts_by_cohort = {k: len(v) for k, v in filter_pools.items()}
+    samples_by_cohort = {
+        k: heapq.nlargest(safe_limit, v, key=lambda x: (x["entry_date"], x["total_score"]))
+        for k, v in filter_pools.items()
+    }
+    samples = samples_by_cohort[clean_filter]
 
     from app.services import scheduler
 
@@ -750,7 +949,9 @@ def run_historical_backtest(
         "hold_days": hold_days,
         "goal": goal,
         "cohort_filter": clean_filter,
-        "sample_total_in_filter": len(pool),
+        "sample_total_in_filter": counts_by_cohort[clean_filter],
+        "counts_by_cohort": counts_by_cohort,
+        "samples_by_cohort": samples_by_cohort,
         "items_tested": items_tested,
         "max_success_ratio": max_success_ratio,
         "max_drift": max_drift,
@@ -807,10 +1008,11 @@ def _round_robin_pick(buckets: dict[tuple[str, str], list[dict[str, Any]]], max_
 
 
 async def enrich_history_for_backtest(limit: int = 20) -> dict[str, Any]:
-    """Fetch 90-day CSQAQ curves using two-tier stratified sampling with 7-day fetch cooldown."""
+    """Fetch 120-day gap-free OHLC curves prioritizing SteamDT klines + 7d avg, fallback to CSQAQ."""
     csqaq_token = db.get_setting("csqaq_token", "").strip()
-    if not csqaq_token:
-        return {"ok": False, "enriched_count": 0, "message": "未配置 CSQAQ ApiToken"}
+    steamdt_key = db.get_setting("steamdt_api_key", "").strip()
+    if not csqaq_token and not steamdt_key:
+        return {"ok": False, "enriched_count": 0, "message": "未配置 SteamDT API_KEY 或 CSQAQ ApiToken"}
 
     rows = db.fetch_all_items_with_snapshots()
     candles_map = db.fetch_candles_grouped(days=120)
@@ -824,14 +1026,19 @@ async def enrich_history_for_backtest(limit: int = 20) -> dict[str, Any]:
         fetched_at = str(r.get("history_90d_fetched_at") or "").strip()
         if fetched_at and fetched_at >= cutoff_iso:
             continue
-        if len(candles_map.get(name, [])) >= 60:
+        item_candles = candles_map.get(name, [])
+        has_avg7 = bool(r.get("steam_avg_7d") and float(r["steam_avg_7d"]) > 0)
+        has_ohlc = any(c.get("steam_low") is not None and float(c["steam_low"]) > 0 for c in item_candles[-14:])
+        if len(item_candles) >= 60 and (not steamdt_key or (has_avg7 and has_ohlc)):
             continue
-        if not r.get("csqaq_good_id") or not r.get("steam_sell_price") or float(r["steam_sell_price"]) < 5.0:
+        if not r.get("steam_sell_price") or float(r["steam_sell_price"]) < 5.0:
             continue
-        supply = max(int(r.get("uuyp_sell_num") or 0), int(r.get("buff_sell_num") or 0))
+        if not steamdt_key and not r.get("csqaq_good_id"):
+            continue
+        supply = max(int(r.get("uuyp_sell_num") or 0), int(r.get("buff_sell_num") or 0), int(r.get("c5_sell_num") or 0))
         if supply < 5:
             continue
-        buys = [float(p) for p in (r.get("uuyp_sell_price"), r.get("buff_sell_price")) if p and float(p) > 0]
+        buys = [float(p) for p in (r.get("uuyp_sell_price"), r.get("buff_sell_price"), r.get("c5_sell_price")) if p and float(p) > 0]
         if not buys:
             continue
         best_buy = min(buys)
@@ -841,6 +1048,14 @@ async def enrich_history_for_backtest(limit: int = 20) -> dict[str, Any]:
         if ratio is None or ratio < 0.45 or ratio > 0.95:
             continue
 
+        steam_sell_p = float(r["steam_sell_price"])
+        steam_buy_p = float(r.get("steam_buy_price") or 0.0)
+        spread_pct = ((steam_sell_p - steam_buy_p) / steam_sell_p * 100.0) if (0 < steam_buy_p <= steam_sell_p) else 99.0
+        tp_depth = (
+            int(r.get("uuyp_sell_num") or 0)
+            + int(r.get("buff_sell_num") or 0)
+            + int(r.get("c5_sell_num") or 0)
+        )
         price_tier = (
             "5-30"
             if best_buy < 30.0
@@ -849,10 +1064,14 @@ async def enrich_history_for_backtest(limit: int = 20) -> dict[str, Any]:
         cand = {
             "name": name,
             "category": r.get("category") or "其他饰品",
-            "vol": int(r.get("steam_volume_24h") or r.get("steam_buy_num") or 0),
+            "vol": tp_depth,
         }
-        if supply >= 15 and ratio <= 0.86:
-            ratio_tier = "actionable<=0.75" if ratio <= 0.75 else "control<=0.86"
+        is_souvenir = ("Souvenir" in name) or ("纪念品" in str(r.get("name_cn") or ""))
+        is_bad_wear = ("(Battle-Scarred)" in name) or ("(Well-Worn)" in name)
+        min_ssn_req = 150 if "(Factory New)" in name else 60
+        ssn_val = int(r.get("steam_sell_num") or 0)
+        if not is_souvenir and not is_bad_wear and ssn_val >= min_ssn_req and tp_depth >= 60 and spread_pct <= 15.0 and ratio <= 0.85:
+            ratio_tier = "actionable<=0.78" if ratio <= 0.78 else "control<=0.85"
             tier1_buckets[(price_tier, ratio_tier)].append(cand)
         else:
             tier2_buckets[(price_tier, "fallback")].append(cand)

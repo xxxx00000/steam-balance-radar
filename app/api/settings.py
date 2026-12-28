@@ -86,6 +86,7 @@ def _public_settings_view() -> dict[str, Any]:
         "history_15d_items": db.count_deep_history_items(min_steam_days=15),
         "last_history_enrich_at": raw.get("last_history_enrich_at", ""),
         "last_history_enrich_msg": raw.get("last_history_enrich_msg", ""),
+        "csqaq_ip_status": raw.get("csqaq_ip_status", ""),
         **scheduler.get_sync_runtime_status(),
     }
 
@@ -166,6 +167,15 @@ async def test_provider(payload: ProviderTestRequest) -> dict[str, Any]:
             candidate = db.get_setting("steamdt_api_key", "")
         return await SteamDTProvider(candidate).test_connection()
     return {"ok": False, "provider": payload.provider, "message": "未知数据源"}
+
+
+@router.post("/bind-csqaq-ip")
+async def bind_csqaq_ip() -> dict[str, Any]:
+    token = db.get_setting("csqaq_token", "").strip()
+    if not token:
+        return {"ok": False, "message": "请先保存 CSQAQ ApiToken"}
+    res = await CSQAQProvider(token).bind_local_ip()
+    return {**res, "settings": _public_settings_view()}
 
 
 @router.post("/sync")

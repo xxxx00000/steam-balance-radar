@@ -11,10 +11,50 @@ ROOT = Path(__file__).resolve().parent
 EXE_NAME = "Steam倒余额助手"
 
 
+def _resolve_python() -> str:
+    """Prefer the project .venv interpreter so PyInstaller never bundles without project dependencies."""
+    venv_py = ROOT / ".venv" / "Scripts" / "python.exe"
+    if venv_py.exists():
+        return str(venv_py)
+    return sys.executable
+
+
+def _preflight_imports(py_exec: str) -> None:
+    check_code = (
+        "import httpx, fastapi, uvicorn, pydantic, apscheduler, pystray, PIL, webview, PyInstaller"
+    )
+    res = subprocess.run([py_exec, "-c", check_code], cwd=str(ROOT), capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"打包前依赖自检失败 ({py_exec}): {res.stderr.strip() or res.stdout.strip()}"
+        )
+
+
+def _try_rust_build() -> int | None:
+    if "--python" in sys.argv:
+        return None
+    ps_script = ROOT / "build_rust_exe.ps1"
+    cargo_bin = Path.home() / ".cargo" / "bin" / "cargo.exe"
+    if not ps_script.exists() or (not shutil.which("cargo") and not cargo_bin.exists()):
+        return None
+    print("Detected Rust toolchain; building native single-file Rust executable via build_rust_exe.ps1...")
+    res = subprocess.run(
+        ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(ps_script)],
+        cwd=str(ROOT),
+    )
+    return res.returncode
+
+
 def main() -> int:
+    rust_rc = _try_rust_build()
+    if rust_rc is not None:
+        return rust_rc
+
+    py_exec = _resolve_python()
+    _preflight_imports(py_exec)
     icon_path = ROOT / "app" / "static" / "assets" / "app_icon.ico"
     cmd = [
-        sys.executable,
+        py_exec,
         "-m",
         "PyInstaller",
         "--noconfirm",

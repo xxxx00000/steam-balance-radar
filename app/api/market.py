@@ -8,10 +8,22 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 from app import db
-from app.providers.manager import enrich_single_item_from_csqaq
+from app.providers.manager import (
+    enrich_item_from_steamdt,
+    enrich_single_item_from_csqaq,
+    _persist_quotes,
+)
 from app.providers.steam_market import fetch_price_overview
+from app.providers.steamdt import SteamDTProvider
+from app.providers.csqaq import CSQAQProvider
 from app.services import scheduler
-from app.services.scoring import GOAL_TO_STRATEGY, build_smart_picks, score_item
+from app.services.scoring import (
+    GOAL_TO_STRATEGY,
+    TIER_RANK,
+    build_smart_picks,
+    latest_market_regime,
+    score_item,
+)
 from app.services.steam_fee import calc_knife_ratio
 
 router = APIRouter(prefix="/api/market", tags=["market"])
@@ -46,12 +58,14 @@ def get_smart_picks(
     budget: float = Query(500.0, ge=1.0, le=100000.0),
     goal: str = Query("safe"),
     platform: str = Query("best"),
-    max_ratio: float = Query(0.75, ge=0.50, le=0.95),
+    max_ratio: float = Query(0.80, ge=0.50, le=0.95),
     include_cheap_cases: bool = Query(False),
 ) -> dict[str, Any]:
     strategy = GOAL_TO_STRATEGY.get(goal, "balanced")
     rows = db.fetch_all_items_with_snapshots()
-    candles_map = db.fetch_candles_grouped(days=30)
+    candles_map = db.fetch_candles_grouped(days=60)
+    mkt_regime = latest_market_regime(candles_map)
+    settings = db.get_all_settings()
 
     scored = [
         score_item(
@@ -60,6 +74,7 @@ def get_smart_picks(
             candles=candles_map.get(row["market_hash_name"], []),
             strategy=strategy,
             platform_filter=platform,
+            market_regime=mkt_regime,
         )
         for row in rows
     ]
@@ -70,9 +85,10 @@ def get_smart_picks(
         goal=goal,
         limit=9,
         max_ratio=max_ratio,
+        min_unit_price=12.0,
         include_cheap_cases=include_cheap_cases,
+        macro_raw=settings.get("macro_market_json", ""),
     )
-    settings = db.get_all_settings()
     result["summary"] = {
         "total_items": len(scored),
         "unread_alerts": db.count_unread_alerts(),
@@ -91,6 +107,7 @@ def get_recommendations(
     min_volume: int | None = Query(None),
     max_cv: float | None = Query(None),
     hide_high_risk: bool = Query(False),
+    min_tier: str = Query(""),
     search: str = Query(""),
     sort_by: str = Query("total_score"),
     sort_dir: str = Query("desc"),
@@ -98,7 +115,8 @@ def get_recommendations(
     page_size: int = Query(100, ge=20, le=500),
 ) -> dict[str, Any]:
     rows = db.fetch_all_items_with_snapshots()
-    candles_map = db.fetch_candles_grouped(days=30)
+    candles_map = db.fetch_candles_grouped(days=60)
+    mkt_regime = latest_market_regime(candles_map)
 
     all_scored = [
         score_item(
@@ -107,17 +125,21 @@ def get_recommendations(
             candles=candles_map.get(row["market_hash_name"], []),
             strategy=strategy,
             platform_filter=platform,
+            market_regime=mkt_regime,
         )
         for row in rows
     ]
 
     kw = search.strip().lower()
+    clean_min_tier = min_tier.strip().upper()
+    min_tier_rank = TIER_RANK.get(clean_min_tier, 0) if clean_min_tier in TIER_RANK else 0
     filtered: list[dict[str, Any]] = []
     for item in all_scored:
         buy_p = item.get("best_buy_price")
-        ratio = item.get("ratio_sell")
+        ratio = item.get("ratio_clearing") or item.get("ratio_sell")
         vol = int(item.get("steam_volume_24h") or 0)
         cv_14 = float(item.get("cv_14d") or 0.0)
+        tier_rank = TIER_RANK.get(item.get("liquidity_tier", "D"), 0)
 
         if min_price is not None and (buy_p is None or buy_p < min_price):
             continue
@@ -128,6 +150,8 @@ def get_recommendations(
         if min_volume is not None and vol < min_volume:
             continue
         if max_cv is not None and cv_14 > max_cv:
+            continue
+        if min_tier_rank > 0 and tier_rank < min_tier_rank:
             continue
         if hide_high_risk and item.get("risk_level") == "high":
             continue
@@ -140,11 +164,13 @@ def get_recommendations(
     reverse = sort_dir.lower() != "asc"
     valid_sort_fields = {
         "total_score",
+        "ratio_clearing",
         "ratio_sell",
         "ratio_buy",
         "best_buy_price",
         "steam_sell_price",
         "steam_volume_24h",
+        "liquidity_score",
         "cv_14d",
         "change_7d_pct",
         "price_percentile_30d",
@@ -158,13 +184,19 @@ def get_recommendations(
         return (0, float(val))
 
     filtered.sort(key=_sort_key, reverse=reverse)
-    if key_name in ("ratio_sell", "ratio_buy") and not reverse:
+    if key_name in ("ratio_clearing", "ratio_sell", "ratio_buy") and not reverse:
         filtered.sort(key=lambda o: (1 if o.get(key_name) is None else 0, float(o.get(key_name) or 999)))
 
-    valid_ratios = [it["ratio_sell"] for it in filtered if it.get("ratio_sell") is not None]
+    valid_ratios = [
+        (it.get("ratio_clearing") or it.get("ratio_sell"))
+        for it in filtered
+        if (it.get("ratio_clearing") or it.get("ratio_sell")) is not None and it.get("risk_level") != "high"
+    ]
     low_risk_good = [
         it for it in filtered
-        if it.get("risk_level") == "low" and (it.get("ratio_sell") or 99) <= 0.78
+        if it.get("risk_level") != "high"
+        and it.get("liquidity_tier") in ("S", "A", "B")
+        and ((it.get("ratio_clearing") or it.get("ratio_sell") or 99) <= 0.80)
     ]
     settings = db.get_all_settings()
     total_filtered = len(filtered)
@@ -205,13 +237,15 @@ async def get_item_detail(
 
     if enrich:
         try:
-            enriched = await enrich_single_item_from_csqaq(market_hash_name)
-            if enriched:
-                row = db.fetch_item_detail(market_hash_name) or row
+            sdt_key = db.get_setting("steamdt_api_key", "").strip()
+            if sdt_key:
+                await enrich_item_from_steamdt(market_hash_name, sdt_key, days=90, include_quote=False)
+            await enrich_single_item_from_csqaq(market_hash_name)
+            row = db.fetch_item_detail(market_hash_name) or row
         except Exception:
             pass
 
-    candles = db.fetch_item_candles(market_hash_name, days=30)
+    candles = db.fetch_item_candles(market_hash_name, days=60)
     scored = score_item(
         item=row,
         snapshot=row,
@@ -248,19 +282,68 @@ async def verify_steam_price(market_hash_name: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="未找到该饰品")
 
     res = await fetch_price_overview(market_hash_name)
+    source_used = "steam_live"
     if not res.get("ok"):
-        return {
-            "ok": False,
-            "error": res.get("error") or "校对失败",
-            "item": None,
-        }
-
-    lowest = res.get("lowest_price")
-    vol = res.get("volume")
-    db.update_snapshot_steam_price(market_hash_name, lowest, vol)
+        # Domestic fallback: SteamDT real-time single quote + 7d avg, then CSQAQ good detail
+        sdt_key = db.get_setting("steamdt_api_key", "").strip()
+        csqaq_token = db.get_setting("csqaq_token", "").strip()
+        fallback_ok = False
+        if sdt_key:
+            try:
+                sdt = SteamDTProvider(sdt_key)
+                q = await sdt.fetch_single_quote(market_hash_name, name_cn=row.get("name_cn", ""))
+                avg_map = await sdt.fetch_avg_prices_parsed(market_hash_name)
+                if q and q.steam_sell_price:
+                    q.steam_avg_7d = avg_map["steam_avg_7d"]
+                    q.buff_avg_7d = avg_map["buff_avg_7d"]
+                    q.uuyp_avg_7d = avg_map["uuyp_avg_7d"]
+                    q.c5_avg_7d = avg_map["c5_avg_7d"]
+                    _persist_quotes([q])
+                    res = {
+                        "ok": True,
+                        "source": "steamdt_live",
+                        "lowest_price": q.steam_sell_price,
+                        "median_price": avg_map["steam_avg_7d"],
+                        "volume": None,
+                    }
+                    source_used = "steamdt_live"
+                    fallback_ok = True
+            except Exception:
+                pass
+        if not fallback_ok and csqaq_token and row.get("csqaq_good_id"):
+            try:
+                cq = CSQAQProvider(csqaq_token)
+                detail = await cq.fetch_good_detail(int(row["csqaq_good_id"]))
+                if detail and detail.steam_sell_price:
+                    _persist_quotes([detail])
+                    res = {
+                        "ok": True,
+                        "source": "csqaq_live",
+                        "lowest_price": detail.steam_sell_price,
+                        "median_price": None,
+                        "volume": detail.steam_turnover_24h,
+                    }
+                    source_used = "csqaq_live"
+                    fallback_ok = True
+            except Exception:
+                pass
+        if not fallback_ok:
+            return {
+                "ok": False,
+                "error": res.get("error") or "校对失败（Steam直连超时且备用源暂无报价）",
+                "item": None,
+            }
+    else:
+        db.update_snapshot_steam_price(
+            market_hash_name,
+            res.get("lowest_price"),
+            res.get("volume"),
+            steam_median_price=res.get("median_price"),
+        )
+        res["source"] = source_used
 
     updated_row = db.fetch_item_detail(market_hash_name) or row
-    candles = db.fetch_item_candles(market_hash_name, days=30)
+    candles = db.fetch_item_candles(market_hash_name, days=60)
     scored = score_item(item=updated_row, snapshot=updated_row, candles=candles)
     return {
         "ok": True,

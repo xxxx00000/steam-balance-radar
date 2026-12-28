@@ -50,15 +50,15 @@ def _evaluate_rule_against_item(rule: dict[str, Any], scored: dict[str, Any]) ->
     name_cn = scored.get("name_cn") or scored["market_hash_name"]
 
     if rule_type == "ratio_below":
-        if platform in ("uuyp", "eco", "buff"):
+        if platform in ("uuyp", "eco", "buff", "c5"):
             val = (scored.get("ratio_by_platform") or {}).get(platform)
         else:
-            val = scored.get("ratio_sell")
+            val = scored.get("ratio_clearing") or scored.get("ratio_sell")
         if val is not None and val <= threshold:
             return (
                 True,
                 float(val),
-                f"{name_cn} 当前挂刀比例为 {val:.4f} ({val * 10:.2f} 折)，已低于设定阈值 {threshold:.4f}",
+                f"{name_cn} 当前可成交挂刀比例为 {val:.4f} ({val * 10:.2f} 折)，已低于设定阈值 {threshold:.4f}",
             )
     elif rule_type == "drop_1d_above":
         change_1d = float(scored.get("change_1d_pct") or 0.0)
@@ -78,7 +78,7 @@ def _evaluate_rule_against_item(rule: dict[str, Any], scored: dict[str, Any]) ->
                 f"{name_cn} 当前处于近30日 {pct:.1f}% 低位分位（阈值 <= {threshold:.1f}%）",
             )
     elif rule_type == "price_below":
-        if platform in ("uuyp", "eco", "buff"):
+        if platform in ("uuyp", "eco", "buff", "c5"):
             price = scored.get(f"{platform}_sell_price")
         else:
             price = scored.get("best_buy_price")
@@ -98,7 +98,7 @@ async def evaluate_alerts(bypass_cooldown: bool = False) -> list[dict[str, Any]]
         return []
 
     rows = db.fetch_all_items_with_snapshots()
-    candles_map = db.fetch_candles_grouped(days=30)
+    candles_map = db.fetch_candles_grouped(days=60)
     by_name = {r["market_hash_name"]: r for r in rows}
 
     webhook_url = db.get_setting("webhook_url", "")

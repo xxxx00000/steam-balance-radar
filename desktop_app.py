@@ -193,7 +193,7 @@ def _run_fallback_control_panel(server_thread: ServerThread | None, start_minimi
     tk.Button(
         root,
         text="立即刷新行情并结算测试",
-        bg="#152033",
+        bg="#1e2028",
         fg="#e6edf7",
         command=_trigger_refresh,
         **btn_style,

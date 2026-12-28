@@ -46,7 +46,7 @@ async def fetch_price_overview(market_hash_name: str) -> dict[str, Any]:
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
     try:
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=3.5, follow_redirects=True) as client:
             resp = await client.get(url, params=params, headers=headers)
         if resp.status_code == 429:
             return {"ok": False, "error": "Steam 公开接口触发频率限制 (HTTP 429)，请稍后再试"}

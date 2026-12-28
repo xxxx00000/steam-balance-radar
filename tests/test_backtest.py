@@ -124,6 +124,10 @@ def test_historical_rolling_backtest(client: TestClient):
     assert data["recommended_cohort"]["max_adverse_drift"] is not None
     assert data["recommended_cohort"]["low_slippage_rate_pct"] is not None
     assert len(data["samples"]) > 0
+    assert set(data["counts_by_cohort"].keys()) == {"recommended", "high_score", "recommended_fail", "non_recommended", "all"}
+    assert set(data["samples_by_cohort"].keys()) == {"recommended", "high_score", "recommended_fail", "non_recommended", "all"}
+    assert data["counts_by_cohort"]["recommended"] == data["recommended_cohort"]["count"]
+    assert data["counts_by_cohort"]["all"] == data["baseline_cohort"]["count"]
     assert "算法推荐组" in data["feasibility_verdict"]
     assert "failure_breakdown" in data
     val = data["validation"]
@@ -410,3 +414,191 @@ def test_enrich_history_never_loops_on_sparse_item(tmp_path, monkeypatch):
     assert r1["enriched_count"] == 3
     assert r2["enriched_count"] == 3
     assert set(r1["enriched_items"]).isdisjoint(set(r2["enriched_items"]))
+
+
+def test_steamdt_merge_priority_and_db_freshness_guard(tmp_path, monkeypatch):
+    from app.providers.base import MarketItemQuote
+    from app.providers.manager import _merge_quote
+
+    # 1. _merge_quote lets SteamDT live prices override stale CSQAQ prices
+    q_csqaq = MarketItemQuote(
+        market_hash_name="AK-47 | FreshTest",
+        name_cn="测试步枪",
+        steam_sell_price=120.0,
+        steam_buy_price=110.0,
+        steam_sell_num=80,
+        uuyp_sell_price=72.0,
+        uuyp_sell_num=100,
+        source="csqaq",
+    )
+    q_sdt = MarketItemQuote(
+        market_hash_name="AK-47 | FreshTest",
+        name_cn="测试步枪",
+        steam_sell_price=98.5,
+        steam_buy_price=92.0,
+        steam_sell_num=140,
+        c5_sell_price=68.0,
+        c5_sell_num=90,
+        source="steamdt",
+    )
+    merged = _merge_quote(q_csqaq, q_sdt)
+    assert merged.steam_sell_price == 98.5
+    assert merged.steam_buy_price == 92.0
+    assert merged.steam_sell_num == 140
+    assert merged.c5_sell_price == 68.0
+    assert merged.source == "steamdt+csqaq"
+
+    # 2. DB 48h freshness guard prevents subsequent CSQAQ rolling batch from overwriting live SteamDT/steam_live
+    db_file = tmp_path / "freshness.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_file))
+    db.init_db()
+    now = db.utc_now_iso()
+    db.upsert_items_and_snapshots(
+        [
+            {
+                "market_hash_name": "AK-47 | FreshTest",
+                "name_cn": "测试步枪",
+                "category": "步枪",
+                "rarity": "保密",
+                "csqaq_good_id": 1,
+                "uuyp_id": None,
+                "buff_id": None,
+                "c5_id": None,
+                "image_url": None,
+                "updated_at": now,
+            }
+        ],
+        [
+            {
+                "market_hash_name": "AK-47 | FreshTest",
+                "steam_sell_price": 98.5,
+                "steam_buy_price": 92.0,
+                "steam_volume_24h": 140,
+                "steam_buy_num": 500,
+                "steam_sell_num": 140,
+                "steam_price_source": "steamdt",
+                "steam_price_updated_at": now,
+                "uuyp_sell_price": 72.0,
+                "uuyp_buy_price": None,
+                "uuyp_sell_num": 100,
+                "eco_sell_price": None,
+                "eco_sell_num": None,
+                "buff_sell_price": 73.0,
+                "buff_sell_num": 100,
+                "c5_sell_price": 68.0,
+                "c5_sell_num": 90,
+                "c5_updated_at": now,
+                "change_1d_hint": 0.0,
+                "change_7d_hint": 0.0,
+                "change_30d_hint": 0.0,
+                "source": "steamdt",
+                "updated_at": now,
+            }
+        ],
+    )
+
+    later = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+    db.upsert_items_and_snapshots(
+        [],
+        [
+            {
+                "market_hash_name": "AK-47 | FreshTest",
+                "steam_sell_price": 135.0,  # frozen/stale CSQAQ value that must be ignored!
+                "steam_buy_price": 120.0,
+                "steam_volume_24h": 500,
+                "steam_buy_num": 500,
+                "steam_sell_num": 80,
+                "uuyp_sell_price": 71.0,
+                "uuyp_buy_price": None,
+                "uuyp_sell_num": 110,
+                "eco_sell_price": None,
+                "eco_sell_num": None,
+                "buff_sell_price": 72.5,
+                "buff_sell_num": 110,
+                "c5_sell_price": None,
+                "c5_sell_num": None,
+                "change_1d_hint": 0.0,
+                "change_7d_hint": 0.0,
+                "change_30d_hint": 0.0,
+                "source": "csqaq",
+                "updated_at": later,
+            }
+        ],
+    )
+    detail = db.fetch_item_detail("AK-47 | FreshTest")
+    assert detail is not None
+    assert detail["steam_sell_price"] == 98.5
+    assert detail["steam_sell_num"] == 140
+    assert detail["steam_price_source"] == "steamdt"
+    # Live verify persists median_price & steam_live source
+    db.update_snapshot_steam_price("AK-47 | FreshTest", 97.0, 210, steam_median_price=96.2)
+    verified = db.fetch_item_detail("AK-47 | FreshTest")
+    assert verified is not None
+    assert verified["steam_median_price"] == 96.2
+    assert verified["steam_live_volume_24h"] == 210
+    assert verified["steam_price_source"] == "steam_live"
+
+
+def test_c5_alert_candle_source_scrub_and_multi_tier_case(client: TestClient, tmp_path, monkeypatch):
+    # 1. Alert API accepts C5 platform
+    c5_resp = client.post(
+        "/api/alerts/rules",
+        json={
+            "market_hash_name": "AK-47 | Slate (Field-Tested)",
+            "rule_type": "ratio_below",
+            "platform": "c5",
+            "threshold": 0.75,
+            "note": "C5 预警测试",
+        },
+    )
+    assert c5_resp.status_code == 200
+    assert c5_resp.json()["rule"]["platform"] == "c5"
+
+    # 2. Multi-tier test case persists target_max_ratio=0.80 and settles against 0.80 (not hardcoded 0.75)
+    tc_resp = client.post(
+        "/api/backtest/cases",
+        json={
+            "market_hash_name": "AK-47 | Slate (Field-Tested)",
+            "buy_platform": "uuyp",
+            "buy_price": 78.0,
+            "goal": "safe",
+            "max_ratio": 0.80,
+        },
+    )
+    assert tc_resp.status_code == 200
+    case = tc_resp.json()["case"]
+    assert case["target_max_ratio"] == 0.80
+    # At steam=115.0 -> net=100.0 -> actual_ratio=0.78 (fails 0.75, passes 0.80)
+    db.update_test_case(case["id"], {"settle_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()})
+    settled = client.post(
+        f"/api/backtest/cases/{case['id']}/settle",
+        json={"actual_steam_price": 115.0, "verify_live_steam": False},
+    )
+    assert settled.status_code == 200
+    # Also verify polluted candle volume scrub & source selection
+    db_file = tmp_path / "scrub.db"
+    db.init_db(db_file)
+    now = db.utc_now_iso()
+    db.upsert_items_and_snapshots(
+        [{"market_hash_name": "CaseX", "name_cn": "箱子X", "category": "武器箱", "rarity": "普通", "csqaq_good_id": 9, "uuyp_id": None, "buff_id": None, "c5_id": None, "image_url": None, "updated_at": now}],
+        [{"market_hash_name": "CaseX", "steam_sell_price": 10.0, "steam_buy_price": 9.5, "steam_volume_24h": 500, "steam_buy_num": 50000, "steam_sell_num": 1000, "uuyp_sell_price": 7.0, "uuyp_buy_price": None, "uuyp_sell_num": 200, "eco_sell_price": None, "eco_sell_num": None, "buff_sell_price": 7.1, "buff_sell_num": 200, "c5_sell_price": None, "c5_sell_num": None, "change_1d_hint": 0.0, "change_7d_hint": 0.0, "change_30d_hint": 0.0, "source": "csqaq", "updated_at": now}],
+        db_path=db_file,
+    )
+    db.upsert_candles(
+        [{"market_hash_name": "CaseX", "candle_date": "2026-12-10", "steam_price": 10.0, "uuyp_price": 7.0, "eco_price": None, "buff_price": None, "volume": 50000, "source": "snapshot"}],
+        db_path=db_file,
+    )
+    db.init_db(db_file)
+    candles = db.fetch_item_candles("CaseX", days=30, db_path=db_file)
+    assert len(candles) == 1
+    assert candles[0]["source"] == "snapshot"
+    assert candles[0]["volume"] is None
+    # Overwriting snapshot row with csqaq replaces volume directly
+    db.upsert_candles(
+        [{"market_hash_name": "CaseX", "candle_date": "2026-12-10", "steam_price": 10.1, "uuyp_price": 7.0, "eco_price": None, "buff_price": None, "volume": 950, "source": "csqaq"}],
+        db_path=db_file,
+    )
+    candles2 = db.fetch_item_candles("CaseX", days=30, db_path=db_file)
+    assert candles2[0]["source"] == "csqaq"
+    assert candles2[0]["volume"] == 950
+

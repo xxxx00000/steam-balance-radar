@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app import db
+from app.services.scoring import compute_clearing_sell_price, compute_listing_guidance
 from app.services.steam_fee import calc_knife_ratio, calc_steam_net_proceeds
 
 router = APIRouter(prefix="/api/holdings", tags=["holdings"])
@@ -51,7 +52,11 @@ def _parse_dt(ts: str) -> datetime:
         return datetime.now(timezone.utc)
 
 
-def _enrich_holding(h: dict[str, Any], snapshots: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _enrich_holding(
+    h: dict[str, Any],
+    snapshots: dict[str, dict[str, Any]],
+    candles_map: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     bought_dt = _parse_dt(h["bought_at"])
     lock_days = int(h.get("trade_lock_days") or 7)
@@ -69,9 +74,52 @@ def _enrich_holding(h: dict[str, Any], snapshots: dict[str, dict[str, Any]]) -> 
 
     snap = snapshots.get(h["market_hash_name"])
     cur_steam_sell = float(snap["steam_sell_price"]) if snap and snap.get("steam_sell_price") else None
-    cur_steam_net = calc_steam_net_proceeds(cur_steam_sell)["net_proceeds"] if cur_steam_sell else None
+    cur_steam_buy = float(snap["steam_buy_price"]) if snap and snap.get("steam_buy_price") else None
+    valid_bid = bool(cur_steam_sell and cur_steam_buy and 0 < cur_steam_buy <= cur_steam_sell)
+    cur_clearing_sell = None
+    if snap and cur_steam_sell:
+        cur_tp_depth = (
+            int(snap.get("uuyp_sell_num") or 0)
+            + int(snap.get("buff_sell_num") or 0)
+            + int(snap.get("c5_sell_num") or 0)
+        )
+        cur_steam_sell_num = int(snap["steam_sell_num"]) if snap.get("steam_sell_num") is not None else None
+        cur_median = float(snap["steam_median_price"]) if snap.get("steam_median_price") else None
+        cur_avg7 = float(snap["steam_avg_7d"]) if snap.get("steam_avg_7d") else None
+        anchors = [cur_steam_sell]
+        if cur_avg7 and cur_avg7 > 0:
+            anchors.append(cur_avg7)
+        if valid_bid:
+            clr = compute_clearing_sell_price(
+                steam_sell=cur_steam_sell,
+                steam_buy=cur_steam_buy,
+                tp_depth=cur_tp_depth if cur_tp_depth > 0 else None,
+                steam_sell_num=cur_steam_sell_num,
+                steam_median_price=cur_median,
+            )
+            if clr:
+                anchors.append(clr)
+        cur_clearing_sell = round(max(cur_steam_buy, min(anchors)) if valid_bid else min(anchors), 2)
+    cur_steam_net = calc_steam_net_proceeds(cur_clearing_sell)["net_proceeds"] if cur_clearing_sell else None
     est_total_steam_net = round(cur_steam_net * qty, 2) if cur_steam_net else None
-    est_ratio = calc_knife_ratio(buy_price, cur_steam_sell) if cur_steam_sell else None
+    est_ratio = calc_knife_ratio(buy_price, cur_clearing_sell) if cur_clearing_sell else None
+
+    c_rows = (candles_map or {}).get(h["market_hash_name"], [])
+    highs = [
+        float(c.get("steam_high") or c.get("steam_price") or 0.0)
+        for c in c_rows
+        if (c.get("steam_high") or c.get("steam_price"))
+    ]
+    guidance = compute_listing_guidance(
+        steam_sell=cur_steam_sell,
+        steam_buy=cur_steam_buy if valid_bid else None,
+        valid_bid=valid_bid,
+        exec_sell=cur_clearing_sell,
+        steam_avg_7d=float(snap["steam_avg_7d"]) if (snap and snap.get("steam_avg_7d")) else None,
+        steam_highs=highs,
+    )
+    inst_ratio = calc_knife_ratio(buy_price, guidance["instant_sell_price"]) if guidance["instant_sell_price"] else None
+    list_ratio = calc_knife_ratio(buy_price, guidance["recommended_list_price"]) if guidance["recommended_list_price"] else None
 
     realized_ratio = None
     if h.get("status") == "sold" and h.get("sold_net_proceeds") and total_cost > 0:
@@ -85,9 +133,16 @@ def _enrich_holding(h: dict[str, Any], snapshots: dict[str, dict[str, Any]]) -> 
         "lock_progress_pct": lock_progress_pct,
         "total_cost": total_cost,
         "current_steam_sell": cur_steam_sell,
+        "current_clearing_sell": cur_clearing_sell,
         "current_steam_net": cur_steam_net,
         "est_total_steam_net": est_total_steam_net,
         "est_ratio": est_ratio,
+        "instant_sell_price": guidance["instant_sell_price"],
+        "instant_net_proceeds": guidance["instant_net_proceeds"],
+        "instant_ratio": inst_ratio,
+        "recommended_list_price": guidance["recommended_list_price"],
+        "recommended_list_net": guidance["recommended_list_net"],
+        "recommended_list_ratio": list_ratio,
         "realized_ratio": realized_ratio,
     }
 
@@ -96,7 +151,8 @@ def _enrich_holding(h: dict[str, Any], snapshots: dict[str, dict[str, Any]]) -> 
 def get_holdings() -> dict[str, Any]:
     raw_holdings = db.list_holdings()
     snapshots = {r["market_hash_name"]: r for r in db.fetch_all_items_with_snapshots()}
-    enriched = [_enrich_holding(h, snapshots) for h in raw_holdings]
+    candles_map = db.fetch_candles_grouped(days=14)
+    enriched = [_enrich_holding(h, snapshots, candles_map) for h in raw_holdings]
 
     active = [h for h in enriched if h["status"] == "holding"]
     sold = [h for h in enriched if h["status"] == "sold"]

@@ -28,6 +28,7 @@ class TestCaseCreate(BaseModel):
     quantity: int = Field(1, ge=1)
     hold_days: int = Field(7, ge=0, le=30)
     goal: Literal["safe", "cheap", "fast"] = "safe"
+    max_ratio: float = Field(0.78, ge=0.50, le=0.95)
     note: str = ""
 
 
@@ -75,6 +76,7 @@ def add_case(payload: TestCaseCreate) -> dict[str, Any]:
             quantity=payload.quantity,
             hold_days=payload.hold_days,
             goal=payload.goal,
+            max_ratio=payload.max_ratio,
             note=payload.note,
         )
         return {"ok": True, "case": created}

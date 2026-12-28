@@ -2,7 +2,16 @@
 
 const THEME_KEY = "app-theme";
 const STYLE_KEY = "app-style";
+const RATIO_KEY = "app-smart-max-ratio-v5";
 const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+const TIER_LABELS = {
+  S: "S 极速",
+  A: "A 高流通",
+  B: "B 稳妥",
+  C: "C 观察",
+  D: "D 偏冷",
+};
 
 const PLATFORM_NAMES = {
   uuyp: "悠悠有品",
@@ -15,8 +24,9 @@ const state = {
   smartBudget: 500,
   smartGoal: "safe",
   smartPlatform: "best",
-  smartMaxRatio: 0.75,
+  smartMaxRatio: Number(localStorage.getItem(RATIO_KEY) || 0.80),
   smartIncludeCheapCases: false,
+  smartDiscountCounts: [],
   smartPicks: [],
   strategy: "balanced",
   sortBy: "total_score",
@@ -34,6 +44,16 @@ const state = {
   autofillPollTimer: null,
   historyPollTimer: null,
   btCohortFilter: "recommended",
+  btLastResult: null,
+  btRequestSeq: 0,
+};
+
+const BT_COHORT_LABELS = {
+  recommended: "推荐组",
+  high_score: "高评分推荐 (≥75)",
+  recommended_fail: "推荐未达标复盘",
+  non_recommended: "非推荐组",
+  all: "全部明细",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -239,12 +259,78 @@ async function loadSmartPicks() {
     });
     const data = await apiFetch(`/api/market/smart-picks?${q.toString()}`);
     state.smartPicks = [...(data.picks || []), ...(data.near_miss_picks || [])];
+    state.smartDiscountCounts = data.discount_tier_counts || [];
     updateTopbarSummary(data.summary || {});
+    renderMacroThermometer(data.market_thermometer || {}, data.max_ratio || 0.80);
+    updateDiscountTierCounts(state.smartDiscountCounts);
     renderBudgetPlan(data.budget_plan);
-    renderSmartPicksGrid(data.picks || [], data.near_miss_picks || [], data.max_ratio || 0.75);
+    renderSmartPicksGrid(data.picks || [], data.near_miss_picks || [], data.max_ratio || 0.80);
   } catch (err) {
     $("smartPicksGrid").innerHTML = `<div class="empty-state text-danger">${escapeHtml(err.message)}</div>`;
   }
+}
+
+function renderMacroThermometer(tm = {}, currentMaxRatio = 0.80) {
+  const badge = $("macroRegimeBadge");
+  const idxText = $("macroIndexText");
+  const floorText = $("macroFloorText");
+  const jumpBtn = $("btnJumpBestTier");
+  if (!badge || !idxText || !floorText) return;
+
+  const regime = tm.regime || "normal";
+  badge.className = `badge ${regime === "bear" ? "badge-risk" : regime === "choppy" ? "badge-warn" : "badge-good"}`;
+  badge.textContent = tm.label || "大盘平稳期";
+
+  const idxParts = [];
+  if (tm.broad_index != null) {
+    const c1 = tm.chg_1d_pct != null ? `${tm.chg_1d_pct >= 0 ? "+" : ""}${Number(tm.chg_1d_pct).toFixed(2)}%` : "--";
+    const c7 = tm.chg_7d_pct != null ? `${tm.chg_7d_pct >= 0 ? "+" : ""}${Number(tm.chg_7d_pct).toFixed(2)}%` : "--";
+    idxParts.push(`大盘 ${Number(tm.broad_index).toFixed(1)} (1日 ${c1} / 7日 ${c7})`);
+  }
+  if (tm.greedy_score != null) {
+    idxParts.push(`热度 ${Number(tm.greedy_score).toFixed(0)}${tm.greedy_label ? "·" + tm.greedy_label : ""}`);
+  }
+  idxText.textContent = idxParts.length ? idxParts.join(" · ") : "指数数据待同步";
+
+  const floorParts = [];
+  if (tm.best_safe_zhe != null) {
+    floorParts.push(`稳健最优 ${Number(tm.best_safe_zhe).toFixed(2)}折`);
+  } else {
+    floorParts.push("稳健最优 暂无");
+  }
+  if (tm.best_instant_zhe != null) {
+    floorParts.push(`秒出最优 ${Number(tm.best_instant_zhe).toFixed(2)}折`);
+  }
+  floorText.innerHTML = `今日安全水位：<strong>${escapeHtml(floorParts.join(" / "))}</strong>（≤8.8折池 ${tm.safe_total_count ?? 0} 件）`;
+
+  if (jumpBtn) {
+    const targetEntry = (state.smartDiscountCounts || []).find((c) => Number(c.count || 0) > 0);
+    if (targetEntry && Number(targetEntry.max_ratio) > Number(currentMaxRatio) + 0.005) {
+      jumpBtn.textContent = `切至今日最优档 (≤${(Number(targetEntry.max_ratio) * 10).toFixed(1)}折 · ${targetEntry.count}件)`;
+      jumpBtn.dataset.targetRatio = String(targetEntry.max_ratio);
+      jumpBtn.classList.remove("hidden");
+    } else {
+      jumpBtn.classList.add("hidden");
+    }
+  }
+}
+
+function syncSmartDiscountPills() {
+  document.querySelectorAll("#smartDiscountPills .seg-btn").forEach((pill) => {
+    const r = Number(pill.dataset.ratio);
+    pill.classList.toggle("active", Math.abs(r - Number(state.smartMaxRatio)) < 0.005);
+  });
+}
+
+function updateDiscountTierCounts(counts = []) {
+  for (const entry of counts) {
+    const key = Number(entry.max_ratio).toFixed(2);
+    const el = document.querySelector(`[data-tier-count="${key}"]`);
+    if (el) {
+      el.textContent = String(entry.count ?? 0);
+    }
+  }
+  syncSmartDiscountPills();
 }
 
 function renderBudgetPlan(plan) {
@@ -262,18 +348,22 @@ function renderBudgetPlan(plan) {
 
   $("budgetPlanItems").innerHTML = plan.allocations
     .map(
-      (a) => `
+      (a) => {
+        const effR = Number(a.ratio_clearing || a.ratio_sell || 0);
+        const tier = a.liquidity_tier || "B";
+        return `
       <div class="plan-item-chip">
         <div>
           <div class="item-title">${escapeHtml(a.name_cn)}</div>
-          <div class="small muted">${escapeHtml(a.platform_label)} · <strong class="tabular">${a.qty}</strong> 件 × ${fmtPrice(a.unit_price)}</div>
+          <div class="small muted"><span class="tier-badge tier-${escapeHtml(tier)}" style="margin-right:4px;">${escapeHtml(TIER_LABELS[tier] || tier)}</span>${escapeHtml(a.platform_label)} · <strong class="tabular">${a.qty}</strong> 件 × ${fmtPrice(a.unit_price)}</div>
         </div>
         <div style="text-align:right">
-          <div class="tabular text-success" style="margin-bottom:4px;"><strong>${(a.ratio_sell * 10).toFixed(2)}折</strong></div>
+          <div class="tabular text-success" style="margin-bottom:4px;"><strong>${(effR * 10).toFixed(2)}折</strong></div>
           <a class="btn btn-xs btn-primary" href="${escapeHtml(a.link || "#")}" target="_blank" rel="noopener noreferrer">购买</a>
         </div>
       </div>
-    `
+    `;
+      }
     )
     .join("");
 }
@@ -303,8 +393,24 @@ function renderSmartPickCard(it, isNearMiss = false) {
 
   const buyUrl = (it.links && it.links[it.best_platform]) || (it.links && it.links.uuyp) || "#";
   const encodedName = encodeURIComponent(it.market_hash_name);
+  const tier = it.liquidity_tier || "D";
+  const tierCls = `tier-${tier}`;
+  const effRatio = it.ratio_safe_7d || it.ratio_clearing || it.ratio_sell;
+  const execZhe = it.ratio_exec ? `${(Number(it.ratio_exec) * 10).toFixed(2)}折` : "--";
+  const quickStr = it.ratio_buy ? `${(Number(it.ratio_buy) * 10).toFixed(2)}折` : "无求购";
+  const doiStr = it.turnover_days_doi != null && it.turnover_days_doi < 999
+    ? `${Number(it.turnover_days_doi).toFixed(1)}天${it.is_daily_sales_estimated ? "(估)" : "(实)"}`
+    : "活跃";
+  const depthParts = [`三方深度 ${it.tp_depth ?? 0}`];
+  if (it.best_plat_sell_num != null) {
+    depthParts.push(`${it.best_platform_label}在售 ${it.best_plat_sell_num}`);
+  }
+  if (it.steam_sell_num != null) {
+    depthParts.push(`Steam在售 ${it.steam_sell_num}`);
+  }
   const tagsHtml = [
-    `<span class="badge ${verdictCls}">${isNearMiss ? "观察池" : escapeHtml(it.verdict)}</span>`,
+    `<span class="tier-badge ${tierCls}">${escapeHtml(TIER_LABELS[tier] || tier)}</span>`,
+    `<span class="badge ${verdictCls}">${isNearMiss ? "安全下一档" : escapeHtml(it.verdict)}</span>`,
     ...(it.positive_tags || []).slice(0, 2).map((t) => `<span class="badge badge-good">${escapeHtml(t)}</span>`),
     ...(it.risk_tags || []).slice(0, 2).map((t) => `<span class="badge badge-risk">${escapeHtml(t)}</span>`),
   ].join("");
@@ -319,27 +425,31 @@ function renderSmartPickCard(it, isNearMiss = false) {
           <div class="tags-row" style="margin-top:4px;">${tagsHtml}</div>
         </div>
         <div class="pick-zhe-box">
-          <div class="pick-zhe-val tabular ${ratioClass(it.ratio_sell)}">${it.discount_zhe}折</div>
-          <div class="item-sub tabular">评分 ${Number(it.total_score || 0).toFixed(0)}</div>
+          <div class="pick-zhe-val tabular ${ratioClass(effRatio)}">${it.discount_zhe}折</div>
+          <div class="item-sub tabular">7日稳健 · 评分 ${Number(it.total_score || 0).toFixed(0)}</div>
         </div>
       </div>
 
       <div class="pick-metrics">
         <div class="pick-metric-cell">
-          <div class="lbl">${escapeHtml(it.best_platform_label)}买入价</div>
+          <div class="lbl">${escapeHtml(it.best_platform_label)}买入底价</div>
           <div class="num tabular">${fmtPrice(it.best_buy_price)}</div>
         </div>
         <div class="pick-metric-cell">
-          <div class="lbl">7日保守税后</div>
-          <div class="num tabular text-success">${fmtPrice(it.predicted_steam_net_7d || it.steam_net_sell)}</div>
+          <div class="lbl">7日稳健税后 / 挂单指导</div>
+          <div class="num tabular text-success">${fmtPrice(it.predicted_steam_net_7d || it.clearing_net_sell || it.steam_net_sell)} <span class="muted small">(${it.recommended_list_price ? `挂¥${Number(it.recommended_list_price).toFixed(2)}` : "--"})</span></div>
         </div>
         <div class="pick-metric-cell">
-          <div class="lbl">买 ${it.recommended_qty} 件省</div>
-          <div class="num tabular text-success">${fmtPrice(it.plan_savings)}</div>
+          <div class="lbl">7日均价折 / 求购秒出折</div>
+          <div class="num tabular">${execZhe} / ${quickStr}</div>
+        </div>
+        <div class="pick-metric-cell">
+          <div class="lbl">周转天数(DOI) / 建议买 ${it.recommended_qty} 件</div>
+          <div class="num tabular">${doiStr} · 省 <span class="text-success">${fmtPrice(it.plan_savings)}</span></div>
         </div>
       </div>
 
-      <div class="pick-advice">${escapeHtml(it.plain_advice)}</div>
+      <div class="pick-advice">${escapeHtml(it.plain_advice)} <span class="muted small tabular">（${escapeHtml(depthParts.join(" · "))}）</span></div>
 
       <div class="pick-actions">
         <a class="btn btn-primary" href="${escapeHtml(buyUrl)}" target="_blank" rel="noopener noreferrer">去${escapeHtml(it.best_platform_label)}</a>
@@ -354,13 +464,18 @@ function renderSmartPickCard(it, isNearMiss = false) {
 function renderSmartPicksGrid(picks, nearMissPicks = [], maxRatio = 0.75) {
   const grid = $("smartPicksGrid");
   if (!picks.length) {
+    const nextTier = (state.smartDiscountCounts || []).find(
+      (c) => Number(c.max_ratio) > Number(maxRatio) + 0.005 && Number(c.count || 0) > 0
+    );
+    const relaxTarget = nextTier ? Number(nextTier.max_ratio) : (Number(maxRatio) < 0.80 ? 0.80 : 0.85);
+    const relaxLabel = `切换至 ≤ ${(relaxTarget * 10).toFixed(1)} 折${nextTier ? `（${nextTier.count} 件现货）` : ""}`;
     const emptyBanner = `
       <div class="empty-state">
-        <div style="font-size:14px;font-weight:600;margin-bottom:6px;">当前实时行情暂无 ≤ ${Number(maxRatio).toFixed(2)}（${(Number(maxRatio) * 10).toFixed(1)} 折）的稳健标的</div>
-        <div class="muted small" style="margin-bottom:12px;">系统坚持宁缺毋滥原则，不推荐高风险或折扣偏高标的。可稍后刷新，或放宽查看观察池：</div>
+        <div style="font-size:14px;font-weight:600;margin-bottom:6px;">当前大盘下暂无满足 ≤ ${(Number(maxRatio) * 10).toFixed(1)} 折的安全硬通货</div>
+        <div class="muted small" style="margin-bottom:12px;">DAHC-V1 已拦截冷门、纪念品、战痕/破损、三方先行阴跌及 Steam 虚高挂单，下方若有卡片则为已过全部风控的下一档安全现货。</div>
         <div class="inline-actions" style="justify-content:center;">
-          <button id="btnRelaxTo078" class="btn btn-primary" type="button">放宽至 ≤ 0.78 查看观察池</button>
-          <button id="btnShowCheapCases" class="btn" type="button">包含低价武器箱</button>
+          <button id="btnRelaxToNextTier" class="btn btn-primary" data-target-ratio="${relaxTarget.toFixed(2)}" type="button">${escapeHtml(relaxLabel)}</button>
+          <button id="btnShowCheapCases" class="btn" type="button">含 ¥5–¥12 高流通小件</button>
         </div>
       </div>
     `;
@@ -368,11 +483,13 @@ function renderSmartPicksGrid(picks, nearMissPicks = [], maxRatio = 0.75) {
       ? nearMissPicks.map((it) => renderSmartPickCard(it, true)).join("")
       : "";
     grid.innerHTML = emptyBanner + nearHtml;
-    const relaxBtn = $("btnRelaxTo078");
+    const relaxBtn = $("btnRelaxToNextTier");
     if (relaxBtn) {
       relaxBtn.addEventListener("click", () => {
-        state.smartMaxRatio = 0.78;
-        $("smartMaxRatioSelect").value = "0.78";
+        const nextR = Number(relaxBtn.dataset.targetRatio || 0.80);
+        state.smartMaxRatio = nextR;
+        localStorage.setItem(RATIO_KEY, String(nextR));
+        syncSmartDiscountPills();
         loadSmartPicks();
       });
     }
@@ -403,6 +520,7 @@ function buildFilterParams() {
   if ($("filterMaxPrice").value) params.set("max_price", $("filterMaxPrice").value);
   if ($("filterMaxRatio").value) params.set("max_ratio", $("filterMaxRatio").value);
   if ($("filterMinVolume").value) params.set("min_volume", $("filterMinVolume").value);
+  if ($("filterMinTier") && $("filterMinTier").value) params.set("min_tier", $("filterMinTier").value);
   if ($("filterSearch").value.trim()) params.set("search", $("filterSearch").value.trim());
   if ($("filterHideHighRisk").checked) params.set("hide_high_risk", "true");
   return params.toString();
@@ -441,14 +559,14 @@ async function loadRecommendations(resetPage = false) {
     updatePaginationUI(data.pagination || {});
     renderRecommendationsTable();
   } catch (err) {
-    $("recommendationsBody").innerHTML = `<tr><td colspan="12" class="empty-cell text-danger">${escapeHtml(err.message)}</td></tr>`;
+    $("recommendationsBody").innerHTML = `<tr><td colspan="13" class="empty-cell text-danger">${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
 function renderRecommendationsTable() {
   const tbody = $("recommendationsBody");
   if (!state.items.length) {
-    tbody.innerHTML = `<tr><td colspan="12" class="empty-cell">没有符合当前筛选条件的饰品</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="13" class="empty-cell">没有符合当前筛选条件的饰品</td></tr>`;
     return;
   }
 
@@ -457,6 +575,8 @@ function renderRecommendationsTable() {
       const chg7 = Number(it.change_7d_pct || 0);
       const chgCls = chg7 >= 0 ? "text-success" : "text-danger";
       const chgStr = `${chg7 >= 0 ? "+" : ""}${chg7.toFixed(2)}%`;
+      const tier = it.liquidity_tier || "D";
+      const effRatio = it.ratio_clearing || it.ratio_sell;
 
       const tagsHtml = [
         ...(it.positive_tags || []).map((t) => `<span class="badge badge-good">${escapeHtml(t)}</span>`),
@@ -474,13 +594,17 @@ function renderRecommendationsTable() {
           <td class="tabular">${fmtPrice(it.best_buy_price)}</td>
           <td class="tabular">
             <div>${fmtPrice(it.steam_sell_price)}</div>
-            <div class="item-sub">税后 ${fmtPrice(it.steam_net_sell)}</div>
+            <div class="item-sub">可成交 ${fmtPrice(it.clearing_sell_price || it.steam_sell_price)}</div>
           </td>
-          <td class="tabular ${ratioClass(it.ratio_sell)}">${fmtRatio(it.ratio_sell)}</td>
+          <td class="tabular ${ratioClass(effRatio)}">
+            <div>${fmtRatio(effRatio)}</div>
+            <div class="item-sub">挂单 ${fmtRatio(it.ratio_sell)}</div>
+          </td>
           <td class="tabular muted">${fmtRatio(it.ratio_buy)}</td>
+          <td><span class="tier-badge tier-${escapeHtml(tier)}">${escapeHtml(TIER_LABELS[tier] || tier)}</span></td>
           <td class="tabular ${chgCls}">${chgStr}</td>
           <td class="tabular">${(Number(it.cv_14d || 0) * 100).toFixed(2)}%</td>
-          <td class="tabular">${it.steam_volume_24h ?? 0}</td>
+          <td class="tabular">${it.tp_depth ?? 0}</td>
           <td>
             <div class="score-bar-wrap">
               <strong class="tabular">${Number(it.total_score || 0).toFixed(1)}</strong>
@@ -532,12 +656,13 @@ async function openItemDetail(marketHashName) {
     $("modalItemTitle").textContent = it.name_cn;
     $("modalItemSub").textContent = `${it.market_hash_name} · ${it.category || "饰品"} · 数据源 ${it.source}`;
 
+    const medianNote = it.steam_median_price ? ` · 24h中位 ${fmtPrice(it.steam_median_price)}` : "";
     $("modalMetrics").innerHTML = `
-      <div class="metric-chip"><div class="label">悠悠有品底价</div><div class="val tabular">${fmtPrice(it.uuyp_sell_price)}</div></div>
-      <div class="metric-chip"><div class="label">BUFF 底价</div><div class="val tabular">${fmtPrice(it.buff_sell_price)}</div></div>
-      <div class="metric-chip"><div class="label">C5 / ECO 底价</div><div class="val tabular">${fmtPrice(it.c5_sell_price || it.eco_sell_price)}</div></div>
-      <div class="metric-chip"><div class="label">Steam 在售 / 税后</div><div class="val tabular">${fmtPrice(it.steam_sell_price)} / ${fmtPrice(it.steam_net_sell)}</div></div>
-      <div class="metric-chip"><div class="label">最优挂刀比例</div><div class="val tabular ${ratioClass(it.ratio_sell)}">${fmtRatio(it.ratio_sell)}</div></div>
+      <div class="metric-chip"><div class="label">悠悠 / BUFF / C5</div><div class="val tabular">${fmtPrice(it.uuyp_sell_price)} / ${fmtPrice(it.buff_sell_price)}</div></div>
+      <div class="metric-chip"><div class="label">Steam 可成交 / 税后</div><div class="val tabular">${fmtPrice(it.clearing_sell_price || it.steam_sell_price)} / ${fmtPrice(it.clearing_net_sell || it.steam_net_sell)}</div></div>
+      <div class="metric-chip"><div class="label">Steam 最高求购 / 价差</div><div class="val tabular">${fmtPrice(it.steam_buy_price)} (${it.spread_pct ?? "--"}%)${medianNote}</div></div>
+      <div class="metric-chip"><div class="label">可成交 / 秒出比例</div><div class="val tabular ${ratioClass(it.ratio_clearing || it.ratio_sell)}">${fmtRatio(it.ratio_clearing || it.ratio_sell)} / ${fmtRatio(it.ratio_buy)}</div></div>
+      <div class="metric-chip"><div class="label">流通等级 / 三方深度</div><div class="val tabular">${escapeHtml(TIER_LABELS[it.liquidity_tier] || it.liquidity_tier || "--")} · ${it.tp_depth ?? 0}件</div></div>
       <div class="metric-chip"><div class="label">30日分位 / 日斜率</div><div class="val tabular">${it.price_percentile_30d}% / ${it.slope_pct_per_day >= 0 ? "+" : ""}${it.slope_pct_per_day}%</div></div>
     `;
 
@@ -825,6 +950,7 @@ async function loadHoldings() {
             <td class="tabular">
               <div>${fmtPrice(h.current_steam_sell)}</div>
               <div class="item-sub">预计到手 ${fmtPrice(isSold ? h.sold_net_proceeds : h.est_total_steam_net)}</div>
+              ${isSold ? "" : `<div class="guidance-line">秒出 ${fmtPrice(h.instant_sell_price)} · 24h挂 ${fmtPrice(h.recommended_list_price)}</div>`}
             </td>
             <td>${ratioCell}</td>
             <td>
@@ -832,7 +958,7 @@ async function loadHoldings() {
                 ${
                   isSold
                     ? ""
-                    : `<button class="btn btn-xs btn-primary" data-sell-id="${h.id}" data-sell-name="${escapeHtml(h.name_cn)}" data-sell-price="${h.current_steam_sell || ""}" type="button">卖出结算</button><button class="btn btn-xs" data-edit-holding="${h.id}" type="button">修改</button>`
+                    : `<button class="btn btn-xs btn-primary" data-sell-id="${h.id}" data-sell-name="${escapeHtml(h.name_cn)}" data-sell-price="${h.recommended_list_price || h.current_steam_sell || ""}" data-sell-instant="${h.instant_sell_price || ""}" data-sell-list="${h.recommended_list_price || ""}" type="button">卖出结算</button><button class="btn btn-xs" data-edit-holding="${h.id}" type="button">修改</button>`
                 }
                 <button class="btn btn-xs btn-danger" data-del-holding="${h.id}" type="button">删除</button>
               </div>
@@ -959,8 +1085,61 @@ async function loadTestCases() {
   }
 }
 
+function renderHistoricalSamplesTable() {
+  const res = state.btLastResult;
+  if (!res) return;
+  const filterKey = state.btCohortFilter || "recommended";
+  const samples = (res.samples_by_cohort && res.samples_by_cohort[filterKey]) || res.samples || [];
+  const totalInFilter =
+    (res.counts_by_cohort && res.counts_by_cohort[filterKey] != null
+      ? res.counts_by_cohort[filterKey]
+      : res.sample_total_in_filter) ?? samples.length;
+
+  const countLbl = $("btSampleCountLabel");
+  if (countLbl) {
+    countLbl.textContent = `当前「${BT_COHORT_LABELS[filterKey] || filterKey}」共 ${totalInFilter} 笔，显示最近 ${samples.length} 笔`;
+  }
+
+  const body = $("btSamplesBody");
+  if (!samples.length) {
+    const baseCount = Number((res.baseline_cohort && res.baseline_cohort.count) || 0);
+    const maxR = Number(res.max_success_ratio || 0.78);
+    if (baseCount === 0) {
+      body.innerHTML = `<tr><td colspan="8" class="empty-cell">历史 K 线不足 15 天，请先点击「分层扩充历史库 (+20件)」拉取曲线后重试</td></tr>`;
+    } else {
+      body.innerHTML = `<tr><td colspan="8" class="empty-cell">当前「${escapeHtml(BT_COHORT_LABELS[filterKey] || filterKey)}」在 ≤ ${(maxR * 10).toFixed(1)} 折门槛下暂无匹配样本（全市场已回测 ${baseCount} 笔，可在上方放宽折扣门槛或点击其他分组查看）</td></tr>`;
+    }
+    return;
+  }
+
+  body.innerHTML = samples
+    .map((s) => {
+      const errVal = s.sell_price_error_pct;
+      const errCls = errVal != null && errVal < -5 ? "text-danger" : "text-success";
+      const errStr = errVal != null ? `${errVal >= 0 ? "+" : ""}${errVal}%` : "--";
+      const resultHtml = s.is_success
+        ? '<span class="badge badge-good">成功</span>'
+        : `<span class="badge badge-risk">${escapeHtml(s.failure_reason || "未达标")}</span>`;
+      return `
+        <tr>
+          <td>${escapeHtml(s.name_cn)}</td>
+          <td class="tabular small">${escapeHtml(s.entry_date)} → ${escapeHtml(s.exit_date)}</td>
+          <td class="tabular">${fmtPrice(s.buy_price)}</td>
+          <td class="tabular">${fmtPrice(s.exit_steam_price)}</td>
+          <td class="tabular">${Number(s.predicted_ratio).toFixed(4)} → <strong class="${ratioClass(s.actual_ratio)}">${s.actual_zhe}折</strong></td>
+          <td class="tabular ${errCls}">${errStr}</td>
+          <td><span class="tabular">${Number(s.total_score).toFixed(0)}分</span> · ${s.is_recommended ? '<span class="badge badge-good">推荐组</span>' : '<span class="badge badge-warn">非推荐</span>'}</td>
+          <td>${resultHtml}</td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
 async function runHistoricalBacktestUI() {
   const btn = $("btnRunHistoricalBt");
+  const reqId = ++state.btRequestSeq;
+  const maxRatioVal = Number(($("btMaxRatioSelect") && $("btMaxRatioSelect").value) || 0.78);
   btn.disabled = true;
   btn.textContent = "回测计算中...";
   try {
@@ -969,12 +1148,25 @@ async function runHistoricalBacktestUI() {
       body: JSON.stringify({
         hold_days: 7,
         goal: $("btGoalSelect").value || "safe",
+        max_success_ratio: maxRatioVal,
         cohort_filter: state.btCohortFilter || "recommended",
         sample_limit: 100,
       }),
     });
+    if (reqId !== state.btRequestSeq) return;
+    state.btLastResult = res;
 
     renderHistoryProgressBanner(res.history_progress || {});
+    const colHdr = $("btRatioColHeader");
+    if (colHdr) {
+      colHdr.textContent = `7天达标率 (≤${Number(res.max_success_ratio || maxRatioVal).toFixed(2)}防滑)`;
+    }
+    if (res.counts_by_cohort) {
+      for (const [k, cnt] of Object.entries(res.counts_by_cohort)) {
+        const badge = document.querySelector(`[data-bt-cohort-count="${k}"]`);
+        if (badge) badge.textContent = String(cnt ?? 0);
+      }
+    }
 
     const banner = $("btVerdictBanner");
     banner.className = "notice ok";
@@ -1042,11 +1234,6 @@ async function runHistoricalBacktestUI() {
       bandsCard.classList.remove("hidden");
     }
 
-    const samples = res.samples || [];
-    const countLbl = $("btSampleCountLabel");
-    if (countLbl) {
-      countLbl.textContent = `当前分组共 ${res.sample_total_in_filter ?? samples.length} 笔，显示最近 ${samples.length} 笔`;
-    }
     const vCard = $("btValidationCard");
     if (vCard && res.validation) {
       const val = res.validation || {};
@@ -1093,38 +1280,14 @@ async function runHistoricalBacktestUI() {
       vCard.classList.remove("hidden");
     }
 
-    const body = $("btSamplesBody");
-    if (!samples.length) {
-      body.innerHTML = `<tr><td colspan="8" class="empty-cell">历史 K 线不足 15 天，请先点击「分层扩充历史库 (+20件)」拉取曲线后重试</td></tr>`;
-      return;
-    }
-    body.innerHTML = samples
-      .map((s) => {
-        const errVal = s.sell_price_error_pct;
-        const errCls = errVal != null && errVal < -5 ? "text-danger" : "text-success";
-        const errStr = errVal != null ? `${errVal >= 0 ? "+" : ""}${errVal}%` : "--";
-        const resultHtml = s.is_success
-          ? '<span class="badge badge-good">成功</span>'
-          : `<span class="badge badge-risk">${escapeHtml(s.failure_reason || "未达标")}</span>`;
-        return `
-          <tr>
-            <td>${escapeHtml(s.name_cn)}</td>
-            <td class="tabular small">${escapeHtml(s.entry_date)} → ${escapeHtml(s.exit_date)}</td>
-            <td class="tabular">${fmtPrice(s.buy_price)}</td>
-            <td class="tabular">${fmtPrice(s.exit_steam_price)}</td>
-            <td class="tabular">${Number(s.predicted_ratio).toFixed(4)} → <strong class="${ratioClass(s.actual_ratio)}">${s.actual_zhe}折</strong></td>
-            <td class="tabular ${errCls}">${errStr}</td>
-            <td><span class="tabular">${Number(s.total_score).toFixed(0)}分</span> · ${s.is_recommended ? '<span class="badge badge-good">推荐组</span>' : '<span class="badge badge-warn">非推荐</span>'}</td>
-            <td>${resultHtml}</td>
-          </tr>
-        `;
-      })
-      .join("");
+    renderHistoricalSamplesTable();
   } catch (err) {
-    showToast(err.message);
+    if (reqId === state.btRequestSeq) showToast(err.message);
   } finally {
-    btn.disabled = false;
-    btn.textContent = "运行历史 7 天回测";
+    if (reqId === state.btRequestSeq) {
+      btn.disabled = false;
+      btn.textContent = "运行历史 7 天回测";
+    }
   }
 }
 
@@ -1163,6 +1326,8 @@ async function loadSettings() {
     $("settingWebhookUrl").value = st.webhook_url || "";
     $("settingAutoStart").checked = Boolean(st.auto_start);
     $("settingMinimizeToTray").checked = st.minimize_to_tray !== false;
+    const ipEl = $("csqaqIpStatusText");
+    if (ipEl) ipEl.textContent = st.csqaq_ip_status || "动态宽带 IP 变动时，系统会自动重新绑定白名单。";
     renderRollingCacheHint(st);
   } catch (err) {
     showToast(err.message);
@@ -1320,9 +1485,26 @@ function wireEvents() {
     loadSmartPicks();
   });
 
-  $("smartMaxRatioSelect").addEventListener("change", () => {
-    state.smartMaxRatio = Number($("smartMaxRatioSelect").value || 0.75);
-    loadSmartPicks();
+  const jumpTierBtn = $("btnJumpBestTier");
+  if (jumpTierBtn) {
+    jumpTierBtn.addEventListener("click", () => {
+      const nextR = Number(jumpTierBtn.dataset.targetRatio || 0.80);
+      state.smartMaxRatio = nextR;
+      localStorage.setItem(RATIO_KEY, String(nextR));
+      syncSmartDiscountPills();
+      loadSmartPicks();
+    });
+  }
+
+  syncSmartDiscountPills();
+  document.querySelectorAll("#smartDiscountPills .seg-btn").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      const nextR = Number(pill.dataset.ratio || 0.75);
+      state.smartMaxRatio = nextR;
+      localStorage.setItem(RATIO_KEY, String(nextR));
+      syncSmartDiscountPills();
+      loadSmartPicks();
+    });
   });
 
   $("smartIncludeCheapCases").addEventListener("change", () => {
@@ -1354,6 +1536,7 @@ function wireEvents() {
               buy_platform: item.best_platform,
               buy_price: item.best_buy_price,
               goal: state.smartGoal,
+              max_ratio: state.smartMaxRatio || 0.78,
               note: "来自首页推荐卡片一键测试",
             }),
           });
@@ -1382,7 +1565,7 @@ function wireEvents() {
         state.sortDir = state.sortDir === "desc" ? "asc" : "desc";
       } else {
         state.sortBy = field;
-        state.sortDir = field === "ratio_sell" || field === "ratio_buy" || field === "cv_14d" ? "asc" : "desc";
+        state.sortDir = field === "ratio_clearing" || field === "ratio_sell" || field === "ratio_buy" || field === "cv_14d" ? "asc" : "desc";
       }
       document.querySelectorAll("th.sortable").forEach((el) => el.classList.toggle("active-sort", el === th));
       loadRecommendations(true);
@@ -1391,10 +1574,14 @@ function wireEvents() {
 
   $("btnApplyFilters").addEventListener("click", () => loadRecommendations(true));
   $("filterPlatform").addEventListener("change", () => loadRecommendations(true));
+  if ($("filterMinTier")) {
+    $("filterMinTier").addEventListener("change", () => loadRecommendations(true));
+  }
   $("filterHideHighRisk").addEventListener("change", () => loadRecommendations(true));
   $("filterSearch").addEventListener("keydown", (e) => { if (e.key === "Enter") loadRecommendations(true); });
   $("btnResetFilters").addEventListener("click", () => {
     $("filterPlatform").value = "best";
+    if ($("filterMinTier")) $("filterMinTier").value = "";
     $("filterMinPrice").value = "";
     $("filterMaxPrice").value = "";
     $("filterMaxRatio").value = "";
@@ -1434,7 +1621,8 @@ function wireEvents() {
       document.querySelector('.nav-item[data-tab="alerts"]').click();
       ensureItemOption($("alertItemSelect"), item.market_hash_name, item.name_cn);
       $("alertRuleType").value = "ratio_below";
-      $("alertThreshold").value = item.ratio_sell ? Math.max(0.5, Number((item.ratio_sell - 0.02).toFixed(2))) : 0.72;
+      const curEffR = item.ratio_clearing || item.ratio_sell;
+      $("alertThreshold").value = curEffR ? Math.max(0.5, Number((curEffR - 0.02).toFixed(2))) : 0.72;
       showToast(`已选中 ${item.name_cn}，请设置阈值后添加规则`);
     }
   });
@@ -1528,6 +1716,18 @@ function wireEvents() {
       $("sellItemLabel").textContent = `饰品: ${sellBtn.dataset.sellName}`;
       $("sellSteamPrice").value = sellBtn.dataset.sellPrice || "";
       $("sellNetOverride").value = "";
+      const qWrap = $("sellQuickPriceBtns");
+      if (qWrap) {
+        const instP = sellBtn.dataset.sellInstant;
+        const listP = sellBtn.dataset.sellList;
+        const btns = [];
+        if (instP) btns.push(`<button class="btn btn-xs" type="button" data-fill-sell="${instP}">填秒出价 ¥${Number(instP).toFixed(2)}</button>`);
+        if (listP) btns.push(`<button class="btn btn-xs" type="button" data-fill-sell="${listP}">填24h挂单价 ¥${Number(listP).toFixed(2)}</button>`);
+        qWrap.innerHTML = btns.join("");
+        qWrap.querySelectorAll("button[data-fill-sell]").forEach((b) => {
+          b.addEventListener("click", () => { $("sellSteamPrice").value = b.dataset.fillSell; });
+        });
+      }
       openModal("sellModal");
     } else if (editBtn) {
       const hId = Number(editBtn.dataset.editHolding);
@@ -1592,6 +1792,27 @@ function wireEvents() {
   $("settingsForm").addEventListener("submit", (e) => { e.preventDefault(); saveSettings(false); });
   $("btnSettingsSync").addEventListener("click", () => saveSettings(true));
   $("btnTestCsqaq").addEventListener("click", () => testProviderConn("csqaq", "settingCsqaqToken"));
+  const bindIpBtn = $("btnBindCsqaqIp");
+  if (bindIpBtn) {
+    bindIpBtn.addEventListener("click", async () => {
+      bindIpBtn.disabled = true;
+      try {
+        const res = await apiFetch("/api/settings/bind-csqaq-ip", { method: "POST" });
+        const banner = $("providerTestResult");
+        if (banner) {
+          banner.className = `notice ${res.ok ? "ok" : "err"}`;
+          banner.textContent = res.message || (res.ok ? "IP 白名单已绑定" : "绑定失败");
+          banner.classList.remove("hidden");
+        }
+        if ($("csqaqIpStatusText")) $("csqaqIpStatusText").textContent = res.message || "";
+        showToast(res.message || "操作完成");
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        bindIpBtn.disabled = false;
+      }
+    });
+  }
   $("btnTestSteamdt").addEventListener("click", () => testProviderConn("steamdt", "settingSteamdtKey"));
 
   $("btnCaptureTop3").addEventListener("click", async () => {
@@ -1639,12 +1860,20 @@ function wireEvents() {
   });
 
   $("btnRunHistoricalBt").addEventListener("click", runHistoricalBacktestUI);
+  $("btGoalSelect").addEventListener("change", runHistoricalBacktestUI);
+  if ($("btMaxRatioSelect")) {
+    $("btMaxRatioSelect").addEventListener("change", runHistoricalBacktestUI);
+  }
 
   document.querySelectorAll("#btCohortPills .seg-btn").forEach((pill) => {
     pill.addEventListener("click", () => {
       state.btCohortFilter = pill.dataset.cohort || "recommended";
       document.querySelectorAll("#btCohortPills .seg-btn").forEach((p) => p.classList.toggle("active", p === pill));
-      runHistoricalBacktestUI();
+      if (state.btLastResult) {
+        renderHistoricalSamplesTable();
+      } else {
+        runHistoricalBacktestUI();
+      }
     });
   });
 

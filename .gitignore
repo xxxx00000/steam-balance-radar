@@ -15,6 +15,9 @@ build/
 dist/
 *.exe
 *.spec
+rust_app/target/
+rust_app/webview_host/target/
+rust_app/embedded_ui/
 
 # Python caches
 __pycache__/

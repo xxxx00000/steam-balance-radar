@@ -16,7 +16,7 @@ router = APIRouter(prefix="/api/alerts", tags=["alerts"])
 class AlertRuleCreate(BaseModel):
     market_hash_name: str = Field(..., min_length=1)
     rule_type: Literal["ratio_below", "drop_1d_above", "percentile_below", "price_below"]
-    platform: Literal["best", "uuyp", "eco", "buff"] = "best"
+    platform: Literal["best", "uuyp", "eco", "buff", "c5"] = "best"
     threshold: float = Field(..., gt=0)
     note: str = ""
     enabled: bool = True
@@ -25,7 +25,7 @@ class AlertRuleCreate(BaseModel):
 class AlertRuleUpdate(BaseModel):
     enabled: bool | None = None
     threshold: float | None = Field(default=None, gt=0)
-    platform: Literal["best", "uuyp", "eco", "buff"] | None = None
+    platform: Literal["best", "uuyp", "eco", "buff", "c5"] | None = None
     note: str | None = None
 
 

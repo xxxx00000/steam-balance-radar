@@ -76,6 +76,7 @@ class CSQAQProvider(BaseProvider):
     BASE_URL = "https://api.csqaq.com"
     _global_lock: asyncio.Lock | None = None
     _last_request_ts: float = 0.0
+    _last_ip_bind_ts: float = 0.0
 
     def __init__(self, api_token: str, min_interval: float = 1.35) -> None:
         self.api_token = (api_token or "").strip()
@@ -91,8 +92,47 @@ class CSQAQProvider(BaseProvider):
         return {
             "ApiToken": self.api_token,
             "Content-Type": "application/json",
-            "User-Agent": "SteamBalanceRadar/1.0",
+            "User-Agent": "SteamBalanceRadar/3.0",
         }
+
+    async def bind_local_ip(self) -> dict[str, Any]:
+        """Bind current broadband dynamic IP to CSQAQ whitelist (POST /api/v1/sys/bind_local_ip)."""
+        if not self.api_token:
+            return {"ok": False, "message": "未配置 CSQAQ ApiToken"}
+        from app import db
+
+        lock = self._get_lock()
+        async with lock:
+            elapsed = time.monotonic() - CSQAQProvider._last_request_ts
+            if elapsed < self.min_interval:
+                await asyncio.sleep(self.min_interval - elapsed)
+            try:
+                async with httpx.AsyncClient(base_url=self.BASE_URL, timeout=12.0) as client:
+                    resp = await client.post(
+                        "/api/v1/sys/bind_local_ip",
+                        headers=self._headers(),
+                        json={},
+                    )
+                CSQAQProvider._last_request_ts = time.monotonic()
+                CSQAQProvider._last_ip_bind_ts = time.monotonic()
+                payload = resp.json() if resp.content else {}
+                code = payload.get("code")
+                msg = str(payload.get("msg") or payload.get("message") or "")
+                ok = resp.status_code == 200 and (code in (200, 0, "200", "0", None))
+                stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+                status_text = (
+                    f"已自动绑定当前宽带IP ({stamp})"
+                    if ok
+                    else f"IP白名单绑定失败 (HTTP {resp.status_code}): {msg or '请检查 Token'}"
+                )
+                try:
+                    db.update_settings({"csqaq_ip_status": status_text})
+                except Exception:
+                    pass
+                return {"ok": ok, "message": status_text}
+            except Exception as exc:
+                status_text = f"IP白名单绑定异常: {exc}"
+                return {"ok": False, "message": status_text}
 
     async def _request(
         self,
@@ -105,7 +145,8 @@ class CSQAQProvider(BaseProvider):
             raise ValueError("未配置 CSQAQ ApiToken")
 
         lock = self._get_lock()
-        for attempt in range(2):
+        ip_rebound = False
+        for attempt in range(3):
             async with lock:
                 elapsed = time.monotonic() - CSQAQProvider._last_request_ts
                 if elapsed < self.min_interval:
@@ -120,20 +161,65 @@ class CSQAQProvider(BaseProvider):
                     )
                 CSQAQProvider._last_request_ts = time.monotonic()
 
-            if resp.status_code == 429 and attempt == 0:
+            if resp.status_code == 429 and attempt < 2:
                 await asyncio.sleep(1.6)
                 continue
-            if resp.status_code in (401, 403):
-                raise PermissionError(f"CSQAQ 鉴权失败 (HTTP {resp.status_code})，请检查 ApiToken 或 IP 白名单绑定")
-            resp.raise_for_status()
-            payload = resp.json()
+
+            payload: dict[str, Any] = {}
+            try:
+                payload = resp.json() if resp.content else {}
+            except Exception:
+                payload = {}
+
             code = payload.get("code")
+            msg = str(payload.get("msg") or payload.get("message") or "")
+            is_ip_mismatch = (
+                (resp.status_code == 401 or code in (401, "401"))
+                and ("IP" in msg or "ip" in msg or "绑定" in msg or "白名单" in msg or resp.status_code == 401)
+            )
+            if is_ip_mismatch and not ip_rebound and path != "/api/v1/sys/bind_local_ip":
+                if CSQAQProvider._last_ip_bind_ts == 0.0 or (time.monotonic() - CSQAQProvider._last_ip_bind_ts) > 300.0:
+                    bind_res = await self.bind_local_ip()
+                    ip_rebound = True
+                    if bind_res.get("ok"):
+                        await asyncio.sleep(1.4)
+                        continue
+
+            if resp.status_code in (401, 403):
+                raise PermissionError(f"CSQAQ 鉴权失败 (HTTP {resp.status_code}): {msg or '请检查 ApiToken 或 IP 白名单绑定'}")
+            resp.raise_for_status()
             if code is not None and code not in (200, 0, "200", "0"):
-                msg = payload.get("msg") or payload.get("message") or str(payload)
-                raise RuntimeError(f"CSQAQ 接口返回异常 (code={code}): {msg}")
+                raise RuntimeError(f"CSQAQ 接口返回异常 (code={code}): {msg or payload}")
             return payload
 
         raise RuntimeError("CSQAQ 请求超出频控限制 (429)")
+
+    async def fetch_macro_current_data(self) -> dict[str, Any] | None:
+        """Fetch macro market indices, breadth, and greed score from GET /api/v1/current_data."""
+        if not self.api_token:
+            return None
+        try:
+            payload = await self._request("GET", "/api/v1/current_data")
+            data = payload.get("data") or {}
+            sub = data.get("sub_index_data") or []
+            main_idx = next((x for x in sub if x.get("name_key") == "init" or x.get("name") == "饰品指数"), None)
+            rate = data.get("rate_data") or {}
+            pos7 = int(rate.get("count_positive_7") or 0)
+            neg7 = int(rate.get("count_negative_7") or 0)
+            greedy_series = data.get("greedy") or []
+            latest_greedy = greedy_series[-1][1] if (greedy_series and isinstance(greedy_series[-1], list) and len(greedy_series[-1]) >= 2) else None
+            greedy_status = data.get("greedy_status") or {}
+            return {
+                "csqaq_index": float(main_idx["market_index"]) if (main_idx and main_idx.get("market_index")) else None,
+                "csqaq_chg_1d_pct": float(main_idx["chg_rate"]) if (main_idx and main_idx.get("chg_rate") is not None) else None,
+                "pos_7d_count": pos7,
+                "neg_7d_count": neg7,
+                "breadth_7d_pct": round(pos7 / max(1, pos7 + neg7) * 100.0, 1) if (pos7 + neg7) > 0 else None,
+                "greedy_score": float(latest_greedy) if latest_greedy is not None else None,
+                "greedy_label": str(greedy_status.get("label") or ""),
+            }
+        except Exception:
+            return None
 
     async def test_connection(self) -> dict[str, object]:
         if not self.api_key_ready():
@@ -186,10 +272,9 @@ class CSQAQProvider(BaseProvider):
             return None
         name_cn = info.get("name") or hash_name
         turnover = _to_int(info.get("turnover_number"))
+        real_turnover = turnover if (turnover and turnover > 0) else None
         steam_buy_num = _to_int(info.get("steam_buy_num"))
         steam_sell_num = _to_int(info.get("steam_sell_num"))
-        # Estimate activity cleanly when turnover_number is 0 in CSQAQ response
-        est_vol = turnover if (turnover and turnover > 0) else max(steam_buy_num or 0, min(400, (steam_sell_num or 0) // 3))
 
         return MarketItemQuote(
             market_hash_name=str(hash_name),
@@ -202,8 +287,10 @@ class CSQAQProvider(BaseProvider):
             image_url=info.get("img") or None,
             steam_sell_price=_to_float(info.get("steam_sell_price")),
             steam_buy_price=_to_float(info.get("steam_buy_price")),
-            steam_volume_24h=est_vol,
+            steam_volume_24h=real_turnover or 0,
+            steam_turnover_24h=real_turnover,
             steam_buy_num=steam_buy_num,
+            steam_sell_num=steam_sell_num,
             uuyp_sell_price=_to_float(info.get("yyyp_sell_price")),
             uuyp_buy_price=_to_float(info.get("yyyp_buy_price")),
             uuyp_sell_num=_to_int(info.get("yyyp_sell_num")),
@@ -355,7 +442,7 @@ class CSQAQProvider(BaseProvider):
         name_cn = str(row.get("name") or mhn).strip()
         steam_buy_num = _to_int(row.get("steam_buy_num"))
         turnover = _to_int(row.get("turnover_number"))
-        est_vol = turnover if (turnover and turnover > 0) else max(steam_buy_num or 0, min(400, (steam_sell_num or 0) // 3))
+        real_turnover = turnover if (turnover and turnover > 0) else None
 
         return MarketItemQuote(
             market_hash_name=mhn,
@@ -366,8 +453,10 @@ class CSQAQProvider(BaseProvider):
             image_url=str(row.get("img") or "") or None,
             steam_sell_price=steam_sell_price,
             steam_buy_price=_to_float(row.get("steam_buy_price")),
-            steam_volume_24h=est_vol,
+            steam_volume_24h=real_turnover or 0,
+            steam_turnover_24h=real_turnover,
             steam_buy_num=steam_buy_num,
+            steam_sell_num=steam_sell_num,
             uuyp_sell_price=uuyp_sell_price,
             uuyp_sell_num=uuyp_sell_num,
             buff_sell_price=buff_sell_price,

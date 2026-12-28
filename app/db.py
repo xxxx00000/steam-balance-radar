@@ -32,6 +32,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "history_target_items": "300",
     "last_history_enrich_at": "",
     "last_history_enrich_msg": "",
+    "macro_market_json": "",
+    "csqaq_ip_status": "",
 }
 
 
@@ -98,6 +100,12 @@ def init_db(db_path: str | Path | None = None) -> None:
                 steam_buy_price REAL,
                 steam_volume_24h INTEGER,
                 steam_buy_num INTEGER,
+                steam_sell_num INTEGER,
+                steam_median_price REAL,
+                steam_live_volume_24h INTEGER,
+                steam_verified_at TEXT,
+                steam_price_source TEXT,
+                steam_price_updated_at TEXT,
                 uuyp_sell_price REAL,
                 uuyp_buy_price REAL,
                 uuyp_sell_num INTEGER,
@@ -107,6 +115,7 @@ def init_db(db_path: str | Path | None = None) -> None:
                 buff_sell_num INTEGER,
                 c5_sell_price REAL,
                 c5_sell_num INTEGER,
+                c5_updated_at TEXT,
                 change_1d_hint REAL,
                 change_7d_hint REAL,
                 change_30d_hint REAL,
@@ -194,6 +203,7 @@ def init_db(db_path: str | Path | None = None) -> None:
                 predicted_score REAL,
                 predicted_verdict TEXT DEFAULT '',
                 strategy_goal TEXT DEFAULT 'safe',
+                target_max_ratio REAL,
                 hold_days INTEGER NOT NULL DEFAULT 7,
                 created_at TEXT NOT NULL,
                 settle_at TEXT NOT NULL,
@@ -243,7 +253,23 @@ def init_db(db_path: str | Path | None = None) -> None:
             {
                 "c5_sell_price": "REAL",
                 "c5_sell_num": "INTEGER",
+                "c5_updated_at": "TEXT",
                 "steam_buy_num": "INTEGER",
+                "steam_sell_num": "INTEGER",
+                "steam_median_price": "REAL",
+                "steam_live_volume_24h": "INTEGER",
+                "steam_turnover_24h": "INTEGER",
+                "steam_avg_7d": "REAL",
+                "buff_avg_7d": "REAL",
+                "uuyp_avg_7d": "REAL",
+                "c5_avg_7d": "REAL",
+                "avg_7d_updated_at": "TEXT",
+                "steam_buy_updated_at": "TEXT",
+                "uuyp_updated_at": "TEXT",
+                "buff_updated_at": "TEXT",
+                "steam_verified_at": "TEXT",
+                "steam_price_source": "TEXT",
+                "steam_price_updated_at": "TEXT",
                 "change_1d_hint": "REAL",
                 "change_7d_hint": "REAL",
                 "change_30d_hint": "REAL",
@@ -254,7 +280,102 @@ def init_db(db_path: str | Path | None = None) -> None:
             "history_candles",
             {
                 "source": "TEXT",
+                "steam_high": "REAL",
+                "steam_low": "REAL",
+                "c5_price": "REAL",
             },
+        )
+        # Clean cross-source mismatched legacy Steam buy orders (>14% fake spread or inverted)
+        conn.execute(
+            """
+            UPDATE price_snapshots
+            SET steam_buy_price = NULL,
+                steam_buy_updated_at = NULL
+            WHERE steam_buy_price IS NOT NULL
+              AND steam_sell_price IS NOT NULL
+              AND (
+                  steam_buy_price > steam_sell_price
+                  OR (
+                      steam_buy_updated_at IS NULL
+                      AND steam_price_source = 'steamdt'
+                      AND (steam_sell_price - steam_buy_price) / steam_sell_price > 0.14
+                  )
+              )
+            """
+        )
+        conn.execute(
+            """
+            UPDATE price_snapshots
+            SET uuyp_updated_at = COALESCE(uuyp_updated_at, updated_at)
+            WHERE uuyp_updated_at IS NULL AND uuyp_sell_price IS NOT NULL
+            """
+        )
+        conn.execute(
+            """
+            UPDATE price_snapshots
+            SET buff_updated_at = COALESCE(buff_updated_at, updated_at)
+            WHERE buff_updated_at IS NULL AND buff_sell_price IS NOT NULL
+            """
+        )
+        conn.execute(
+            """
+            UPDATE price_snapshots
+            SET steam_buy_updated_at = COALESCE(steam_buy_updated_at, updated_at)
+            WHERE steam_buy_updated_at IS NULL
+              AND steam_buy_price IS NOT NULL
+              AND COALESCE(steam_price_source, '') != 'steamdt'
+            """
+        )
+        conn.execute(
+            """
+            UPDATE price_snapshots
+            SET steam_price_source = CASE
+                    WHEN source LIKE '%steamdt%' THEN 'steamdt'
+                    ELSE source
+                END,
+                steam_price_updated_at = COALESCE(steam_price_updated_at, updated_at)
+            WHERE steam_price_source IS NULL
+              AND steam_sell_price IS NOT NULL
+              AND source IS NOT NULL
+            """
+        )
+        conn.execute(
+            """
+            UPDATE price_snapshots
+            SET c5_updated_at = updated_at
+            WHERE c5_updated_at IS NULL
+              AND c5_sell_price IS NOT NULL
+              AND source LIKE '%steamdt%'
+            """
+        )
+        _ensure_columns(
+            conn,
+            "history_candles",
+            {
+                "source": "TEXT",
+            },
+        )
+        _ensure_columns(
+            conn,
+            "test_cases",
+            {
+                "target_max_ratio": "REAL",
+            },
+        )
+        # Idempotently scrub legacy snapshot-polluted candle volumes equal to steam_buy_num
+        conn.execute(
+            """
+            UPDATE history_candles
+            SET volume = NULL
+            WHERE volume IS NOT NULL
+              AND EXISTS (
+                  SELECT 1 FROM price_snapshots p
+                  WHERE p.market_hash_name = history_candles.market_hash_name
+                    AND p.steam_buy_num IS NOT NULL
+                    AND history_candles.volume = p.steam_buy_num
+                    AND p.steam_buy_num > COALESCE(p.steam_sell_num, 0) * 3
+              )
+            """
         )
 
         for key, value in DEFAULT_SETTINGS.items():
@@ -303,6 +424,15 @@ def count_items(db_path: str | Path | None = None) -> int:
         return int(row["cnt"]) if row else 0
 
 
+def count_items_with_avg7d(db_path: str | Path | None = None) -> int:
+    """Return count of items having a valid Steam 7-day average transaction price."""
+    with get_conn(db_path) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM price_snapshots WHERE steam_avg_7d IS NOT NULL AND steam_avg_7d > 0"
+        ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+
 def count_deep_history_items(min_steam_days: int = 30, db_path: str | Path | None = None) -> int:
     """Return count of items having at least min_steam_days valid Steam price candles."""
     with get_conn(db_path) as conn:
@@ -317,6 +447,15 @@ def count_deep_history_items(min_steam_days: int = 30, db_path: str | Path | Non
             )
             """,
             (int(min_steam_days),),
+        ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+
+def count_items_with_avg7d(db_path: str | Path | None = None) -> int:
+    """Return count of items having a valid Steam 7-day average transaction price."""
+    with get_conn(db_path) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM price_snapshots WHERE steam_avg_7d IS NOT NULL AND steam_avg_7d > 0"
         ).fetchone()
         return int(row["cnt"]) if row else 0
 
@@ -414,69 +553,229 @@ def upsert_items_and_snapshots(
                 items_data,
             )
         if snapshots_data:
+            normalized_snaps = []
+            for row in snapshots_data:
+                has_steam = row.get("steam_sell_price") is not None
+                has_c5 = row.get("c5_sell_price") is not None
+                raw_src = str(row.get("source") or "")
+                inferred_steam_src = row.get("steam_price_source") or (
+                    ("steamdt" if "steamdt" in raw_src else raw_src) if has_steam else None
+                )
+                normalized_snaps.append(
+                    {
+                        **row,
+                        "steam_sell_num": row.get("steam_sell_num"),
+                        "steam_median_price": row.get("steam_median_price"),
+                        "steam_live_volume_24h": row.get("steam_live_volume_24h"),
+                        "steam_turnover_24h": row.get("steam_turnover_24h"),
+                        "steam_avg_7d": row.get("steam_avg_7d"),
+                        "buff_avg_7d": row.get("buff_avg_7d"),
+                        "uuyp_avg_7d": row.get("uuyp_avg_7d"),
+                        "c5_avg_7d": row.get("c5_avg_7d"),
+                        "avg_7d_updated_at": row.get("avg_7d_updated_at")
+                        or (
+                            row.get("updated_at")
+                            if any(row.get(k) is not None for k in ("steam_avg_7d", "buff_avg_7d", "uuyp_avg_7d", "c5_avg_7d"))
+                            else None
+                        ),
+                        "steam_buy_updated_at": row.get("steam_buy_updated_at")
+                        or (row.get("updated_at") if row.get("steam_buy_price") is not None else None),
+                        "uuyp_updated_at": row.get("uuyp_updated_at")
+                        or (row.get("updated_at") if row.get("uuyp_sell_price") is not None else None),
+                        "buff_updated_at": row.get("buff_updated_at")
+                        or (row.get("updated_at") if row.get("buff_sell_price") is not None else None),
+                        "steam_verified_at": row.get("steam_verified_at"),
+                        "steam_price_source": inferred_steam_src,
+                        "steam_price_updated_at": row.get("steam_price_updated_at") or (row.get("updated_at") if has_steam else None),
+                        "c5_updated_at": row.get("c5_updated_at") or (row.get("updated_at") if has_c5 else None),
+                    }
+                )
             conn.executemany(
                 """
                 INSERT INTO price_snapshots (
                     market_hash_name, steam_sell_price, steam_buy_price, steam_volume_24h, steam_buy_num,
+                    steam_sell_num, steam_median_price, steam_live_volume_24h, steam_turnover_24h,
+                    steam_avg_7d, buff_avg_7d, uuyp_avg_7d, c5_avg_7d, avg_7d_updated_at,
+                    steam_buy_updated_at, uuyp_updated_at, buff_updated_at,
+                    steam_verified_at, steam_price_source, steam_price_updated_at,
                     uuyp_sell_price, uuyp_buy_price, uuyp_sell_num,
                     eco_sell_price, eco_sell_num,
                     buff_sell_price, buff_sell_num,
-                    c5_sell_price, c5_sell_num,
+                    c5_sell_price, c5_sell_num, c5_updated_at,
                     change_1d_hint, change_7d_hint, change_30d_hint,
                     source, updated_at
                 ) VALUES (
                     :market_hash_name, :steam_sell_price, :steam_buy_price, :steam_volume_24h, :steam_buy_num,
+                    :steam_sell_num, :steam_median_price, :steam_live_volume_24h, :steam_turnover_24h,
+                    :steam_avg_7d, :buff_avg_7d, :uuyp_avg_7d, :c5_avg_7d, :avg_7d_updated_at,
+                    :steam_buy_updated_at, :uuyp_updated_at, :buff_updated_at,
+                    :steam_verified_at, :steam_price_source, :steam_price_updated_at,
                     :uuyp_sell_price, :uuyp_buy_price, :uuyp_sell_num,
                     :eco_sell_price, :eco_sell_num,
                     :buff_sell_price, :buff_sell_num,
-                    :c5_sell_price, :c5_sell_num,
+                    :c5_sell_price, :c5_sell_num, :c5_updated_at,
                     :change_1d_hint, :change_7d_hint, :change_30d_hint,
                     :source, :updated_at
                 )
                 ON CONFLICT(market_hash_name) DO UPDATE SET
-                    steam_sell_price = COALESCE(excluded.steam_sell_price, price_snapshots.steam_sell_price),
-                    steam_buy_price = COALESCE(excluded.steam_buy_price, price_snapshots.steam_buy_price),
+                    steam_sell_price = CASE
+                        WHEN price_snapshots.steam_sell_price IS NOT NULL
+                             AND price_snapshots.steam_price_source IN ('steamdt', 'steam_live')
+                             AND price_snapshots.steam_price_updated_at IS NOT NULL
+                             AND (julianday(excluded.updated_at) - julianday(price_snapshots.steam_price_updated_at)) <= 0.25
+                             AND COALESCE(excluded.steam_price_source, excluded.source) = 'csqaq'
+                        THEN price_snapshots.steam_sell_price
+                        ELSE COALESCE(excluded.steam_sell_price, price_snapshots.steam_sell_price)
+                    END,
+                    steam_buy_price = CASE
+                        WHEN excluded.steam_buy_price IS NOT NULL AND excluded.steam_buy_price > 0
+                             AND (excluded.steam_sell_price IS NULL OR excluded.steam_buy_price <= excluded.steam_sell_price)
+                        THEN excluded.steam_buy_price
+                        WHEN excluded.steam_buy_price IS NULL AND excluded.steam_sell_price IS NOT NULL
+                             AND price_snapshots.steam_buy_price IS NOT NULL
+                             AND price_snapshots.steam_buy_updated_at IS NOT NULL
+                             AND ABS(julianday(excluded.updated_at) - julianday(price_snapshots.steam_buy_updated_at)) <= 0.25
+                             AND price_snapshots.steam_buy_price <= excluded.steam_sell_price
+                             AND ABS(excluded.steam_sell_price - COALESCE(price_snapshots.steam_sell_price, excluded.steam_sell_price)) / MAX(0.01, excluded.steam_sell_price) <= 0.05
+                        THEN price_snapshots.steam_buy_price
+                        WHEN excluded.steam_buy_price IS NULL AND excluded.steam_sell_price IS NOT NULL
+                        THEN NULL
+                        ELSE price_snapshots.steam_buy_price
+                    END,
+                    steam_buy_updated_at = CASE
+                        WHEN excluded.steam_buy_price IS NOT NULL AND excluded.steam_buy_price > 0
+                             AND (excluded.steam_sell_price IS NULL OR excluded.steam_buy_price <= excluded.steam_sell_price)
+                        THEN COALESCE(excluded.steam_buy_updated_at, excluded.updated_at)
+                        WHEN excluded.steam_buy_price IS NULL AND excluded.steam_sell_price IS NOT NULL
+                             AND price_snapshots.steam_buy_price IS NOT NULL
+                             AND price_snapshots.steam_buy_updated_at IS NOT NULL
+                             AND ABS(julianday(excluded.updated_at) - julianday(price_snapshots.steam_buy_updated_at)) <= 0.25
+                             AND price_snapshots.steam_buy_price <= excluded.steam_sell_price
+                             AND ABS(excluded.steam_sell_price - COALESCE(price_snapshots.steam_sell_price, excluded.steam_sell_price)) / MAX(0.01, excluded.steam_sell_price) <= 0.05
+                        THEN price_snapshots.steam_buy_updated_at
+                        WHEN excluded.steam_buy_price IS NULL AND excluded.steam_sell_price IS NOT NULL
+                        THEN NULL
+                        ELSE price_snapshots.steam_buy_updated_at
+                    END,
+                    steam_sell_num = CASE
+                        WHEN price_snapshots.steam_sell_num IS NOT NULL
+                             AND price_snapshots.steam_price_source IN ('steamdt', 'steam_live')
+                             AND price_snapshots.steam_price_updated_at IS NOT NULL
+                             AND (julianday(excluded.updated_at) - julianday(price_snapshots.steam_price_updated_at)) <= 0.25
+                             AND COALESCE(excluded.steam_price_source, excluded.source) = 'csqaq'
+                        THEN price_snapshots.steam_sell_num
+                        ELSE COALESCE(excluded.steam_sell_num, price_snapshots.steam_sell_num)
+                    END,
+                    steam_price_source = CASE
+                        WHEN price_snapshots.steam_sell_price IS NOT NULL
+                             AND price_snapshots.steam_price_source IN ('steamdt', 'steam_live')
+                             AND price_snapshots.steam_price_updated_at IS NOT NULL
+                             AND (julianday(excluded.updated_at) - julianday(price_snapshots.steam_price_updated_at)) <= 0.25
+                             AND COALESCE(excluded.steam_price_source, excluded.source) = 'csqaq'
+                        THEN price_snapshots.steam_price_source
+                        ELSE COALESCE(excluded.steam_price_source, price_snapshots.steam_price_source)
+                    END,
+                    steam_price_updated_at = CASE
+                        WHEN price_snapshots.steam_sell_price IS NOT NULL
+                             AND price_snapshots.steam_price_source IN ('steamdt', 'steam_live')
+                             AND price_snapshots.steam_price_updated_at IS NOT NULL
+                             AND (julianday(excluded.updated_at) - julianday(price_snapshots.steam_price_updated_at)) <= 0.25
+                             AND COALESCE(excluded.steam_price_source, excluded.source) = 'csqaq'
+                        THEN price_snapshots.steam_price_updated_at
+                        ELSE COALESCE(excluded.steam_price_updated_at, price_snapshots.steam_price_updated_at)
+                    END,
+                    steam_median_price = COALESCE(excluded.steam_median_price, price_snapshots.steam_median_price),
+                    steam_live_volume_24h = COALESCE(excluded.steam_live_volume_24h, price_snapshots.steam_live_volume_24h),
+                    steam_turnover_24h = COALESCE(excluded.steam_turnover_24h, price_snapshots.steam_turnover_24h),
+                    steam_avg_7d = COALESCE(excluded.steam_avg_7d, price_snapshots.steam_avg_7d),
+                    buff_avg_7d = COALESCE(excluded.buff_avg_7d, price_snapshots.buff_avg_7d),
+                    uuyp_avg_7d = COALESCE(excluded.uuyp_avg_7d, price_snapshots.uuyp_avg_7d),
+                    c5_avg_7d = COALESCE(excluded.c5_avg_7d, price_snapshots.c5_avg_7d),
+                    avg_7d_updated_at = COALESCE(excluded.avg_7d_updated_at, price_snapshots.avg_7d_updated_at),
+                    steam_verified_at = COALESCE(excluded.steam_verified_at, price_snapshots.steam_verified_at),
                     steam_volume_24h = COALESCE(excluded.steam_volume_24h, price_snapshots.steam_volume_24h),
                     steam_buy_num = COALESCE(excluded.steam_buy_num, price_snapshots.steam_buy_num),
                     uuyp_sell_price = COALESCE(excluded.uuyp_sell_price, price_snapshots.uuyp_sell_price),
                     uuyp_buy_price = COALESCE(excluded.uuyp_buy_price, price_snapshots.uuyp_buy_price),
                     uuyp_sell_num = COALESCE(excluded.uuyp_sell_num, price_snapshots.uuyp_sell_num),
+                    uuyp_updated_at = CASE
+                        WHEN excluded.uuyp_sell_price IS NOT NULL THEN COALESCE(excluded.uuyp_updated_at, excluded.updated_at)
+                        ELSE price_snapshots.uuyp_updated_at
+                    END,
                     eco_sell_price = COALESCE(excluded.eco_sell_price, price_snapshots.eco_sell_price),
                     eco_sell_num = COALESCE(excluded.eco_sell_num, price_snapshots.eco_sell_num),
                     buff_sell_price = COALESCE(excluded.buff_sell_price, price_snapshots.buff_sell_price),
                     buff_sell_num = COALESCE(excluded.buff_sell_num, price_snapshots.buff_sell_num),
+                    buff_updated_at = CASE
+                        WHEN excluded.buff_sell_price IS NOT NULL THEN COALESCE(excluded.buff_updated_at, excluded.updated_at)
+                        ELSE price_snapshots.buff_updated_at
+                    END,
                     c5_sell_price = COALESCE(excluded.c5_sell_price, price_snapshots.c5_sell_price),
                     c5_sell_num = COALESCE(excluded.c5_sell_num, price_snapshots.c5_sell_num),
+                    c5_updated_at = CASE
+                        WHEN excluded.c5_sell_price IS NOT NULL THEN COALESCE(excluded.c5_updated_at, excluded.updated_at)
+                        ELSE price_snapshots.c5_updated_at
+                    END,
                     change_1d_hint = COALESCE(excluded.change_1d_hint, price_snapshots.change_1d_hint),
                     change_7d_hint = COALESCE(excluded.change_7d_hint, price_snapshots.change_7d_hint),
                     change_30d_hint = COALESCE(excluded.change_30d_hint, price_snapshots.change_30d_hint),
                     source = excluded.source,
                     updated_at = excluded.updated_at
                 """,
-                snapshots_data,
+                normalized_snaps,
             )
 
 
 def upsert_candles(candles_data: list[dict[str, Any]], db_path: str | Path | None = None) -> None:
-    """Batch upsert daily history candles."""
+    """Batch upsert daily history candles including OHLC Steam bands and C5 closes."""
     if not candles_data:
         return
-    normalized = [{**c, "source": str(c.get("source") or "")} for c in candles_data]
+    normalized = [
+        {
+            "market_hash_name": c["market_hash_name"],
+            "candle_date": c["candle_date"],
+            "steam_price": c.get("steam_price"),
+            "steam_high": c.get("steam_high"),
+            "steam_low": c.get("steam_low"),
+            "uuyp_price": c.get("uuyp_price"),
+            "eco_price": c.get("eco_price"),
+            "buff_price": c.get("buff_price"),
+            "c5_price": c.get("c5_price"),
+            "volume": c.get("volume"),
+            "source": str(c.get("source") or ""),
+        }
+        for c in candles_data
+    ]
     with get_conn(db_path) as conn:
         conn.executemany(
             """
             INSERT INTO history_candles (
-                market_hash_name, candle_date, steam_price, uuyp_price, eco_price, buff_price, volume, source
+                market_hash_name, candle_date, steam_price, steam_high, steam_low,
+                uuyp_price, eco_price, buff_price, c5_price, volume, source
             ) VALUES (
-                :market_hash_name, :candle_date, :steam_price, :uuyp_price, :eco_price, :buff_price, :volume, :source
+                :market_hash_name, :candle_date, :steam_price, :steam_high, :steam_low,
+                :uuyp_price, :eco_price, :buff_price, :c5_price, :volume, :source
             )
             ON CONFLICT(market_hash_name, candle_date) DO UPDATE SET
                 steam_price = COALESCE(excluded.steam_price, history_candles.steam_price),
+                steam_high = COALESCE(excluded.steam_high, history_candles.steam_high),
+                steam_low = COALESCE(excluded.steam_low, history_candles.steam_low),
                 uuyp_price = COALESCE(excluded.uuyp_price, history_candles.uuyp_price),
                 eco_price = COALESCE(excluded.eco_price, history_candles.eco_price),
                 buff_price = COALESCE(excluded.buff_price, history_candles.buff_price),
-                volume = COALESCE(excluded.volume, history_candles.volume),
-                source = COALESCE(NULLIF(excluded.source, ''), history_candles.source)
+                c5_price = COALESCE(excluded.c5_price, history_candles.c5_price),
+                volume = CASE
+                    WHEN COALESCE(history_candles.source, '') = 'snapshot'
+                         AND COALESCE(excluded.source, '') NOT IN ('', 'snapshot')
+                    THEN excluded.volume
+                    ELSE COALESCE(excluded.volume, history_candles.volume)
+                END,
+                source = CASE
+                    WHEN COALESCE(history_candles.source, '') = 'snapshot'
+                         AND COALESCE(excluded.source, '') NOT IN ('', 'snapshot')
+                    THEN excluded.source
+                    ELSE COALESCE(NULLIF(excluded.source, ''), history_candles.source)
+                END
             """,
             normalized,
         )
@@ -488,10 +787,14 @@ def fetch_all_items_with_snapshots(db_path: str | Path | None = None) -> list[di
         rows = conn.execute(
             """
             SELECT i.*, p.steam_sell_price, p.steam_buy_price, p.steam_volume_24h, p.steam_buy_num,
+                   p.steam_sell_num, p.steam_median_price, p.steam_live_volume_24h, p.steam_turnover_24h,
+                   p.steam_avg_7d, p.buff_avg_7d, p.uuyp_avg_7d, p.c5_avg_7d, p.avg_7d_updated_at,
+                   p.steam_buy_updated_at, p.uuyp_updated_at, p.buff_updated_at,
+                   p.steam_verified_at, p.steam_price_source, p.steam_price_updated_at,
                    p.uuyp_sell_price, p.uuyp_buy_price, p.uuyp_sell_num,
                    p.eco_sell_price, p.eco_sell_num,
                    p.buff_sell_price, p.buff_sell_num,
-                   p.c5_sell_price, p.c5_sell_num,
+                   p.c5_sell_price, p.c5_sell_num, p.c5_updated_at,
                    p.change_1d_hint, p.change_7d_hint, p.change_30d_hint,
                    p.source, p.updated_at AS snapshot_updated_at
             FROM items i
@@ -508,10 +811,14 @@ def fetch_item_detail(market_hash_name: str, db_path: str | Path | None = None) 
         row = conn.execute(
             """
             SELECT i.*, p.steam_sell_price, p.steam_buy_price, p.steam_volume_24h, p.steam_buy_num,
+                   p.steam_sell_num, p.steam_median_price, p.steam_live_volume_24h, p.steam_turnover_24h,
+                   p.steam_avg_7d, p.buff_avg_7d, p.uuyp_avg_7d, p.c5_avg_7d, p.avg_7d_updated_at,
+                   p.steam_buy_updated_at, p.uuyp_updated_at, p.buff_updated_at,
+                   p.steam_verified_at, p.steam_price_source, p.steam_price_updated_at,
                    p.uuyp_sell_price, p.uuyp_buy_price, p.uuyp_sell_num,
                    p.eco_sell_price, p.eco_sell_num,
                    p.buff_sell_price, p.buff_sell_num,
-                   p.c5_sell_price, p.c5_sell_num,
+                   p.c5_sell_price, p.c5_sell_num, p.c5_updated_at,
                    p.change_1d_hint, p.change_7d_hint, p.change_30d_hint,
                    p.source, p.updated_at AS snapshot_updated_at
             FROM items i
@@ -617,7 +924,8 @@ def fetch_candles_grouped(days: int = 30, db_path: str | Path | None = None) -> 
     with get_conn(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT market_hash_name, candle_date, steam_price, uuyp_price, eco_price, buff_price, volume
+            SELECT market_hash_name, candle_date, steam_price, steam_high, steam_low,
+                   uuyp_price, eco_price, buff_price, c5_price, volume, source
             FROM history_candles
             ORDER BY market_hash_name ASC, candle_date ASC
             """
@@ -642,7 +950,8 @@ def fetch_item_candles(
     with get_conn(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT market_hash_name, candle_date, steam_price, uuyp_price, eco_price, buff_price, volume
+            SELECT market_hash_name, candle_date, steam_price, steam_high, steam_low,
+                   uuyp_price, eco_price, buff_price, c5_price, volume, source
             FROM history_candles
             WHERE market_hash_name = ?
             ORDER BY candle_date DESC
@@ -653,24 +962,64 @@ def fetch_item_candles(
     return [dict(r) for r in reversed(rows)]
 
 
+def update_snapshot_avg_7d(
+    market_hash_name: str,
+    steam_avg_7d: float | None = None,
+    buff_avg_7d: float | None = None,
+    uuyp_avg_7d: float | None = None,
+    c5_avg_7d: float | None = None,
+    db_path: str | Path | None = None,
+) -> None:
+    """Persist real 7-day average transaction prices fetched from SteamDT /open/cs2/v1/price/avg."""
+    now = utc_now_iso()
+    with get_conn(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE price_snapshots
+            SET steam_avg_7d = COALESCE(?, steam_avg_7d),
+                buff_avg_7d = COALESCE(?, buff_avg_7d),
+                uuyp_avg_7d = COALESCE(?, uuyp_avg_7d),
+                c5_avg_7d = COALESCE(?, c5_avg_7d),
+                avg_7d_updated_at = ?
+            WHERE market_hash_name = ?
+            """,
+            (steam_avg_7d, buff_avg_7d, uuyp_avg_7d, c5_avg_7d, now, market_hash_name),
+        )
+
+
 def update_snapshot_steam_price(
     market_hash_name: str,
     steam_sell_price: float | None,
     steam_volume_24h: int | None,
     db_path: str | Path | None = None,
+    steam_median_price: float | None = None,
 ) -> None:
-    """Update Steam sell price and optional 24h volume after live verification."""
+    """Update Steam sell price, live median price, and optional 24h volume after live verification."""
     now = utc_now_iso()
     with get_conn(db_path) as conn:
         conn.execute(
             """
             UPDATE price_snapshots
             SET steam_sell_price = COALESCE(?, steam_sell_price),
+                steam_median_price = COALESCE(?, steam_median_price),
+                steam_live_volume_24h = COALESCE(?, steam_live_volume_24h),
                 steam_volume_24h = COALESCE(?, steam_volume_24h),
+                steam_verified_at = ?,
+                steam_price_source = 'steam_live',
+                steam_price_updated_at = ?,
                 updated_at = ?
             WHERE market_hash_name = ?
             """,
-            (steam_sell_price, steam_volume_24h, now, market_hash_name),
+            (
+                steam_sell_price,
+                steam_median_price,
+                steam_volume_24h,
+                steam_volume_24h,
+                now,
+                now,
+                now,
+                market_hash_name,
+            ),
         )
 
 
@@ -755,95 +1104,6 @@ def get_alert_rule(rule_id: int, db_path: str | Path | None = None) -> dict[str,
         return dict(row) if row else None
 
 
-def upsert_csqaq_id_cache(rows: list[dict[str, Any]], db_path: str | Path | None = None) -> None:
-    """Persist CSQAQ good_id -> market_hash_name mappings locally."""
-    if not rows:
-        return
-    now = utc_now_iso()
-    payload = [
-        {
-            "csqaq_good_id": int(r["csqaq_good_id"]),
-            "market_hash_name": str(r["market_hash_name"]).strip(),
-            "name_cn": str(r.get("name_cn") or "").strip(),
-            "updated_at": str(r.get("updated_at") or now),
-        }
-        for r in rows
-        if r.get("csqaq_good_id") and str(r.get("market_hash_name") or "").strip()
-    ]
-    if not payload:
-        return
-    with get_conn(db_path) as conn:
-        conn.executemany(
-            """
-            INSERT INTO csqaq_id_cache (csqaq_good_id, market_hash_name, name_cn, updated_at)
-            VALUES (:csqaq_good_id, :market_hash_name, :name_cn, :updated_at)
-            ON CONFLICT(csqaq_good_id) DO UPDATE SET
-                market_hash_name = excluded.market_hash_name,
-                name_cn = COALESCE(NULLIF(excluded.name_cn, ''), csqaq_id_cache.name_cn),
-                updated_at = excluded.updated_at
-            """,
-            payload,
-        )
-
-
-def get_csqaq_id_map(good_ids: list[int] | None = None, db_path: str | Path | None = None) -> dict[int, str]:
-    """Fetch cached CSQAQ good_id -> market_hash_name lookup dictionary."""
-    with get_conn(db_path) as conn:
-        if good_ids is None:
-            rows = conn.execute("SELECT csqaq_good_id, market_hash_name FROM csqaq_id_cache").fetchall()
-            return {int(r["csqaq_good_id"]): str(r["market_hash_name"]) for r in rows}
-
-        clean_ids = sorted({int(gid) for gid in good_ids if gid})
-        if not clean_ids:
-            return {}
-        result: dict[int, str] = {}
-        chunk_size = 400
-        for idx in range(0, len(clean_ids), chunk_size):
-            chunk = clean_ids[idx : idx + chunk_size]
-            placeholders = ",".join("?" for _ in chunk)
-            rows = conn.execute(
-                f"SELECT csqaq_good_id, market_hash_name FROM csqaq_id_cache WHERE csqaq_good_id IN ({placeholders})",
-                chunk,
-            ).fetchall()
-            for r in rows:
-                result[int(r["csqaq_good_id"])] = str(r["market_hash_name"])
-        return result
-
-
-def fetch_steamdt_rotation_slice(
-    offset: int,
-    limit: int = 100,
-    db_path: str | Path | None = None,
-) -> tuple[list[dict[str, str]], int]:
-    """Return a deterministic slice of cached items for SteamDT rotating cross-checks."""
-    safe_limit = max(1, min(100, int(limit)))
-    with get_conn(db_path) as conn:
-        total_row = conn.execute("SELECT COUNT(*) AS cnt FROM items").fetchone()
-        total = int(total_row["cnt"]) if total_row else 0
-        if total == 0:
-            return [], 0
-        safe_offset = 0 if offset < 0 or offset >= total else int(offset)
-        rows = conn.execute(
-            """
-            SELECT market_hash_name, name_cn, category, rarity
-            FROM items
-            ORDER BY market_hash_name ASC
-            LIMIT ? OFFSET ?
-            """,
-            (safe_limit, safe_offset),
-        ).fetchall()
-        slice_items = [
-            {
-                "market_hash_name": str(r["market_hash_name"]),
-                "name_cn": str(r["name_cn"] or r["market_hash_name"]),
-                "category": str(r["category"] or ""),
-                "rarity": str(r["rarity"] or ""),
-            }
-            for r in rows
-        ]
-        return slice_items, total
-
-
 def delete_alert_rule(rule_id: int, db_path: str | Path | None = None) -> bool:
     """Delete an alert rule by ID."""
     with get_conn(db_path) as conn:
@@ -897,6 +1157,15 @@ def count_unread_alerts(db_path: str | Path | None = None) -> int:
         return int(row["cnt"]) if row else 0
 
 
+def count_items_with_avg7d(db_path: str | Path | None = None) -> int:
+    """Return count of items having a valid Steam 7-day average transaction price."""
+    with get_conn(db_path) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM price_snapshots WHERE steam_avg_7d IS NOT NULL AND steam_avg_7d > 0"
+        ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+
 def mark_all_alerts_read(db_path: str | Path | None = None) -> int:
     """Mark all unread alert events as read."""
     with get_conn(db_path) as conn:
@@ -921,95 +1190,6 @@ def get_holding(holding_id: int, db_path: str | Path | None = None) -> dict[str,
     with get_conn(db_path) as conn:
         row = conn.execute("SELECT * FROM holdings WHERE id = ?", (holding_id,)).fetchone()
         return dict(row) if row else None
-
-
-def upsert_csqaq_id_cache(rows: list[dict[str, Any]], db_path: str | Path | None = None) -> None:
-    """Persist CSQAQ good_id -> market_hash_name mappings locally."""
-    if not rows:
-        return
-    now = utc_now_iso()
-    payload = [
-        {
-            "csqaq_good_id": int(r["csqaq_good_id"]),
-            "market_hash_name": str(r["market_hash_name"]).strip(),
-            "name_cn": str(r.get("name_cn") or "").strip(),
-            "updated_at": str(r.get("updated_at") or now),
-        }
-        for r in rows
-        if r.get("csqaq_good_id") and str(r.get("market_hash_name") or "").strip()
-    ]
-    if not payload:
-        return
-    with get_conn(db_path) as conn:
-        conn.executemany(
-            """
-            INSERT INTO csqaq_id_cache (csqaq_good_id, market_hash_name, name_cn, updated_at)
-            VALUES (:csqaq_good_id, :market_hash_name, :name_cn, :updated_at)
-            ON CONFLICT(csqaq_good_id) DO UPDATE SET
-                market_hash_name = excluded.market_hash_name,
-                name_cn = COALESCE(NULLIF(excluded.name_cn, ''), csqaq_id_cache.name_cn),
-                updated_at = excluded.updated_at
-            """,
-            payload,
-        )
-
-
-def get_csqaq_id_map(good_ids: list[int] | None = None, db_path: str | Path | None = None) -> dict[int, str]:
-    """Fetch cached CSQAQ good_id -> market_hash_name lookup dictionary."""
-    with get_conn(db_path) as conn:
-        if good_ids is None:
-            rows = conn.execute("SELECT csqaq_good_id, market_hash_name FROM csqaq_id_cache").fetchall()
-            return {int(r["csqaq_good_id"]): str(r["market_hash_name"]) for r in rows}
-
-        clean_ids = sorted({int(gid) for gid in good_ids if gid})
-        if not clean_ids:
-            return {}
-        result: dict[int, str] = {}
-        chunk_size = 400
-        for idx in range(0, len(clean_ids), chunk_size):
-            chunk = clean_ids[idx : idx + chunk_size]
-            placeholders = ",".join("?" for _ in chunk)
-            rows = conn.execute(
-                f"SELECT csqaq_good_id, market_hash_name FROM csqaq_id_cache WHERE csqaq_good_id IN ({placeholders})",
-                chunk,
-            ).fetchall()
-            for r in rows:
-                result[int(r["csqaq_good_id"])] = str(r["market_hash_name"])
-        return result
-
-
-def fetch_steamdt_rotation_slice(
-    offset: int,
-    limit: int = 100,
-    db_path: str | Path | None = None,
-) -> tuple[list[dict[str, str]], int]:
-    """Return a deterministic slice of cached items for SteamDT rotating cross-checks."""
-    safe_limit = max(1, min(100, int(limit)))
-    with get_conn(db_path) as conn:
-        total_row = conn.execute("SELECT COUNT(*) AS cnt FROM items").fetchone()
-        total = int(total_row["cnt"]) if total_row else 0
-        if total == 0:
-            return [], 0
-        safe_offset = 0 if offset < 0 or offset >= total else int(offset)
-        rows = conn.execute(
-            """
-            SELECT market_hash_name, name_cn, category, rarity
-            FROM items
-            ORDER BY market_hash_name ASC
-            LIMIT ? OFFSET ?
-            """,
-            (safe_limit, safe_offset),
-        ).fetchall()
-        slice_items = [
-            {
-                "market_hash_name": str(r["market_hash_name"]),
-                "name_cn": str(r["name_cn"] or r["market_hash_name"]),
-                "category": str(r["category"] or ""),
-                "rarity": str(r["rarity"] or ""),
-            }
-            for r in rows
-        ]
-        return slice_items, total
 
 
 def create_holding(data: dict[str, Any], db_path: str | Path | None = None) -> dict[str, Any]:
@@ -1091,95 +1271,6 @@ def get_test_case(case_id: int, db_path: str | Path | None = None) -> dict[str, 
         return dict(row) if row else None
 
 
-def upsert_csqaq_id_cache(rows: list[dict[str, Any]], db_path: str | Path | None = None) -> None:
-    """Persist CSQAQ good_id -> market_hash_name mappings locally."""
-    if not rows:
-        return
-    now = utc_now_iso()
-    payload = [
-        {
-            "csqaq_good_id": int(r["csqaq_good_id"]),
-            "market_hash_name": str(r["market_hash_name"]).strip(),
-            "name_cn": str(r.get("name_cn") or "").strip(),
-            "updated_at": str(r.get("updated_at") or now),
-        }
-        for r in rows
-        if r.get("csqaq_good_id") and str(r.get("market_hash_name") or "").strip()
-    ]
-    if not payload:
-        return
-    with get_conn(db_path) as conn:
-        conn.executemany(
-            """
-            INSERT INTO csqaq_id_cache (csqaq_good_id, market_hash_name, name_cn, updated_at)
-            VALUES (:csqaq_good_id, :market_hash_name, :name_cn, :updated_at)
-            ON CONFLICT(csqaq_good_id) DO UPDATE SET
-                market_hash_name = excluded.market_hash_name,
-                name_cn = COALESCE(NULLIF(excluded.name_cn, ''), csqaq_id_cache.name_cn),
-                updated_at = excluded.updated_at
-            """,
-            payload,
-        )
-
-
-def get_csqaq_id_map(good_ids: list[int] | None = None, db_path: str | Path | None = None) -> dict[int, str]:
-    """Fetch cached CSQAQ good_id -> market_hash_name lookup dictionary."""
-    with get_conn(db_path) as conn:
-        if good_ids is None:
-            rows = conn.execute("SELECT csqaq_good_id, market_hash_name FROM csqaq_id_cache").fetchall()
-            return {int(r["csqaq_good_id"]): str(r["market_hash_name"]) for r in rows}
-
-        clean_ids = sorted({int(gid) for gid in good_ids if gid})
-        if not clean_ids:
-            return {}
-        result: dict[int, str] = {}
-        chunk_size = 400
-        for idx in range(0, len(clean_ids), chunk_size):
-            chunk = clean_ids[idx : idx + chunk_size]
-            placeholders = ",".join("?" for _ in chunk)
-            rows = conn.execute(
-                f"SELECT csqaq_good_id, market_hash_name FROM csqaq_id_cache WHERE csqaq_good_id IN ({placeholders})",
-                chunk,
-            ).fetchall()
-            for r in rows:
-                result[int(r["csqaq_good_id"])] = str(r["market_hash_name"])
-        return result
-
-
-def fetch_steamdt_rotation_slice(
-    offset: int,
-    limit: int = 100,
-    db_path: str | Path | None = None,
-) -> tuple[list[dict[str, str]], int]:
-    """Return a deterministic slice of cached items for SteamDT rotating cross-checks."""
-    safe_limit = max(1, min(100, int(limit)))
-    with get_conn(db_path) as conn:
-        total_row = conn.execute("SELECT COUNT(*) AS cnt FROM items").fetchone()
-        total = int(total_row["cnt"]) if total_row else 0
-        if total == 0:
-            return [], 0
-        safe_offset = 0 if offset < 0 or offset >= total else int(offset)
-        rows = conn.execute(
-            """
-            SELECT market_hash_name, name_cn, category, rarity
-            FROM items
-            ORDER BY market_hash_name ASC
-            LIMIT ? OFFSET ?
-            """,
-            (safe_limit, safe_offset),
-        ).fetchall()
-        slice_items = [
-            {
-                "market_hash_name": str(r["market_hash_name"]),
-                "name_cn": str(r["name_cn"] or r["market_hash_name"]),
-                "category": str(r["category"] or ""),
-                "rarity": str(r["rarity"] or ""),
-            }
-            for r in rows
-        ]
-        return slice_items, total
-
-
 def create_test_case(data: dict[str, Any], db_path: str | Path | None = None) -> dict[str, Any]:
     """Insert a new 7-day paper-trading test case."""
     with get_conn(db_path) as conn:
@@ -1188,9 +1279,9 @@ def create_test_case(data: dict[str, Any], db_path: str | Path | None = None) ->
             INSERT INTO test_cases (
                 market_hash_name, name_cn, buy_platform, buy_price, quantity,
                 target_steam_price, target_steam_net, predicted_ratio, predicted_score,
-                predicted_verdict, strategy_goal, hold_days, created_at, settle_at,
+                predicted_verdict, strategy_goal, target_max_ratio, hold_days, created_at, settle_at,
                 status, note
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
             """,
             (
                 data["market_hash_name"],
@@ -1204,6 +1295,7 @@ def create_test_case(data: dict[str, Any], db_path: str | Path | None = None) ->
                 data.get("predicted_score"),
                 data.get("predicted_verdict", ""),
                 data.get("strategy_goal", "safe"),
+                data.get("target_max_ratio"),
                 data.get("hold_days", 7),
                 data["created_at"],
                 data["settle_at"],
@@ -1231,6 +1323,7 @@ def update_test_case(
         "settle_source",
         "note",
         "settle_at",
+        "target_max_ratio",
     }
     fields = {k: v for k, v in updates.items() if k in allowed}
     if not fields:

@@ -101,6 +101,7 @@ class DemoProvider(BaseProvider):
                     steam_buy_price=steam_buy,
                     steam_volume_24h=latest.volume or base_vol,
                     steam_buy_num=max(10, int(base_vol * 0.8)),
+                    steam_sell_num=max(10, int(base_vol * 0.6)),
                     uuyp_sell_price=latest.uuyp_price,
                     uuyp_buy_price=round((latest.uuyp_price or steam_sell * 0.6) * 0.94, 2),
                     uuyp_sell_num=max(8, int(base_vol * 0.35)),

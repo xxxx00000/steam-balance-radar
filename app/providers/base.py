@@ -12,9 +12,12 @@ class HistoryPoint:
 
     candle_date: str
     steam_price: float | None = None
+    steam_high: float | None = None
+    steam_low: float | None = None
     uuyp_price: float | None = None
     eco_price: float | None = None
     buff_price: float | None = None
+    c5_price: float | None = None
     volume: int | None = None
 
 
@@ -34,7 +37,13 @@ class MarketItemQuote:
     steam_sell_price: float | None = None
     steam_buy_price: float | None = None
     steam_volume_24h: int | None = None
+    steam_turnover_24h: int | None = None
     steam_buy_num: int | None = None
+    steam_sell_num: int | None = None
+    steam_avg_7d: float | None = None
+    buff_avg_7d: float | None = None
+    uuyp_avg_7d: float | None = None
+    c5_avg_7d: float | None = None
     uuyp_sell_price: float | None = None
     uuyp_buy_price: float | None = None
     uuyp_sell_num: int | None = None
