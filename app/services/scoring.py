@@ -660,9 +660,7 @@ def score_item(
         if len(steam_lows) >= 5:
             low_med = _quantile(sorted(steam_lows[-14:]), 0.50)
             anchors.append(low_med if has_independent_low else low_med * 0.99)
-        if raw_clearing and raw_clearing > 0 and (
-            valid_bid or (not is_demo and not (steam_avg_7d and steam_avg_7d > 0 and has_independent_low))
-        ):
+        if raw_clearing and raw_clearing > 0 and not (steam_avg_7d and steam_avg_7d > 0 and has_independent_low) and (valid_bid or not is_demo):
             anchors.append(raw_clearing)
         exec_val = min(anchors)
         if valid_bid and steam_buy:
@@ -850,9 +848,9 @@ def score_item(
             (abs(s14[i] - s14[i - 1]) / s14[i - 1] for i in range(1, len(s14)) if s14[i - 1] > 0),
             default=0.0,
         )
-        if min(s14) > 0 and (max(s14) - min(s14)) / min(s14) > 0.15 and (max_1d_jump_14d >= 0.075 or cv_14d > 0.055):
+        if min(s14) > 0 and (max(s14) - min(s14)) / min(s14) > 0.15 and (max_1d_jump_14d >= 0.11 or cv_14d > 0.055):
             saw_tooth_14d = True
-    if (has_short_history and (cv_14d > cv_limit or cv_30d > 0.085)) or saw_tooth_14d:
+    if (has_short_history and (cv_14d > cv_limit or (cv_30d > 0.085 and cv_14d > 0.05))) or saw_tooth_14d:
         risk_tags.append("高波动风险")
     elif has_history and cv_14d <= 0.03 and cv_30d <= 0.035:
         positive_tags.append("低波稳健")

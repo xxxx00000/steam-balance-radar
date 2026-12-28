@@ -883,8 +883,9 @@ pub fn score_item_with_regime(
             let lm = quantile(&l14, 0.50);
             anchors.push(if has_ind_low { lm } else { lm * 0.99 });
         }
+        let has_real_exec_proof = steam_avg_7d.map(|a| a > 0.0).unwrap_or(false) && has_ind_low;
         if let Some(rc) = raw_clearing {
-            if valid_bid || (!is_demo && !(steam_avg_7d.map(|a| a > 0.0).unwrap_or(false) && has_ind_low)) {
+            if !has_real_exec_proof && (valid_bid || !is_demo) {
                 anchors.push(rc);
             }
         }
@@ -1085,11 +1086,11 @@ pub fn score_item_with_regime(
             .map(|w| ((w[1] - w[0]).abs()) / w[0])
             .reduce(f64::max)
             .unwrap_or(0.0);
-        min14 > 0.0 && (max14 - min14) / min14 > 0.15 && (max_1d_jump >= 0.075 || cv_14d > 0.055)
+        min14 > 0.0 && (max14 - min14) / min14 > 0.15 && (max_1d_jump >= 0.11 || cv_14d > 0.055)
     } else {
         false
     };
-    if (has_short_history && (cv_14d > cv_lim || cv_30d > 0.085)) || saw_tooth_14d {
+    if (has_short_history && (cv_14d > cv_lim || (cv_30d > 0.085 && cv_14d > 0.05))) || saw_tooth_14d {
         push_unique(&mut risk_tags, "高波动风险");
     } else if has_history && cv_14d <= 0.03 && cv_30d <= 0.035 {
         push_unique(&mut positive_tags, "低波稳健");

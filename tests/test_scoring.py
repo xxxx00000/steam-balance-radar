@@ -464,6 +464,9 @@ def test_mixed_source_c5_csqaq_continuity_and_mild_uptrend():
     assert pins_mixed["steam_buy_price"] == 47.4
     assert pins_mixed["liquidity_tier"] in ("S", "A", "B")
     assert pins_mixed["dahc_eligible"] is True
+    assert pins_mixed["ratio_exec"] <= 0.82
+    assert pins_mixed["ratio_safe_7d"] <= 0.85
+    assert pins_mixed["ratio_buy"] >= 0.90
 
     # 2. Legacy CSQAQ 10/14 sparse candles on a deep-supply item is NOT falsely demoted to Tier D
     csqaq_sparse = [
