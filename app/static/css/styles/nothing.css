@@ -53,8 +53,9 @@
   --signal-good-bg: transparent;
   --signal-warn: #d4a843;
   --signal-warn-bg: transparent;
-  --signal-danger: #d71921;
+  --signal-danger: #ff4d54;
   --signal-danger-bg: transparent;
+  --nt-signal-dot: #d71921;
   --signal-info: #999999;
   --signal-info-bg: transparent;
 
@@ -104,6 +105,7 @@
   --signal-warn-bg: transparent;
   --signal-danger: #d71921;
   --signal-danger-bg: transparent;
+  --nt-signal-dot: #d71921;
   --signal-info: #595959;
   --signal-info-bg: transparent;
 
@@ -198,12 +200,12 @@
 
   [data-ui-style="nothing"] .nav-item.active::before {
     content: "[ ";
-    color: var(--signal-danger);
+    color: var(--nt-signal-dot);
   }
 
   [data-ui-style="nothing"] .nav-item.active::after {
     content: " ]";
-    color: var(--signal-danger);
+    color: var(--nt-signal-dot);
   }
 
   [data-ui-style="nothing"] .sidebar-footer {
@@ -217,6 +219,22 @@
     background-color: transparent;
     border-bottom: 1px solid var(--nt-border);
     padding: 0 var(--sp-6);
+  }
+}
+
+@media (min-width: 861px) and (max-width: 1080px) {
+  [data-ui-style="nothing"] .sidebar {
+    gap: var(--sp-3);
+    padding: 0 var(--sp-4);
+  }
+  [data-ui-style="nothing"] .nav-item {
+    padding: 6px 8px;
+  }
+}
+
+@media (max-width: 540px) {
+  [data-ui-style="nothing"] .pick-ratio {
+    font-size: 21px;
   }
 }
 
@@ -321,16 +339,14 @@
   background: transparent;
 }
 
-[data-ui-style="nothing"] .seg-group,
-[data-ui-style="nothing"] .style-switcher {
+[data-ui-style="nothing"] .seg-group {
   background: transparent;
   border: 1px solid var(--nt-border-visible);
   border-radius: var(--radius-xs);
   padding: 2px;
 }
 
-[data-ui-style="nothing"] .seg-btn,
-[data-ui-style="nothing"] .style-pill {
+[data-ui-style="nothing"] .seg-btn {
   font-family: var(--font-mono);
   font-size: 11px;
   letter-spacing: 0.05em;
@@ -338,9 +354,7 @@
   border-radius: 2px;
 }
 
-[data-ui-style="nothing"] .seg-btn.active,
-[data-ui-style="nothing"] .style-pill.active,
-html[data-ui-style="nothing"] .style-pill[data-ui-style-pick="nothing"] {
+[data-ui-style="nothing"] .seg-btn.active {
   background-color: var(--nt-display);
   color: var(--text-inverse);
   box-shadow: none;
@@ -431,5 +445,5 @@ html[data-ui-style="nothing"] .style-pill[data-ui-style-pick="nothing"] {
 
 [data-ui-style="nothing"] .status-dot.error,
 [data-ui-style="nothing"] .nav-badge {
-  background-color: var(--signal-danger);
+  background-color: var(--nt-signal-dot);
 }

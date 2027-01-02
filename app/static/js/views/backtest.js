@@ -169,20 +169,25 @@ export async function runHistoricalBacktest() {
 
     const bandsBody = document.getElementById("btScoreBandsBody");
     if (bandsBody) {
-      bandsBody.innerHTML = (res.score_bands || [])
-        .map(
-          (b) => `
-            <tr>
-              <td><strong>${escapeHtml(b.label)}</strong></td>
-              <td class="num-col">${b.count ?? 0}</td>
-              <td class="num-col">${fmtPct(b.success_rate_pct)}</td>
-              <td class="num-col">${b.avg_actual_zhe != null ? `${b.avg_actual_zhe}折` : "--"}</td>
-              <td class="num-col">${fmtPct(b.principal_loss_rate_pct)}</td>
-              <td class="num-col">${fmtPct(b.mae_sell_price_pct)}</td>
-            </tr>
-          `
-        )
-        .join("");
+      const bands = res.score_bands || [];
+      if (!bands.length) {
+        bandsBody.innerHTML = `<tr><td colspan="6" class="text-muted" style="text-align:center;padding:24px;">当前条件下暂无评分分段数据</td></tr>`;
+      } else {
+        bandsBody.innerHTML = bands
+          .map(
+            (b) => `
+              <tr>
+                <td><strong>${escapeHtml(b.label)}</strong></td>
+                <td class="num-col">${b.count ?? 0}</td>
+                <td class="num-col">${fmtPct(b.success_rate_pct)}</td>
+                <td class="num-col">${b.avg_actual_zhe != null ? `${b.avg_actual_zhe}折` : "--"}</td>
+                <td class="num-col">${fmtPct(b.principal_loss_rate_pct)}</td>
+                <td class="num-col">${fmtPct(b.mae_sell_price_pct)}</td>
+              </tr>
+            `
+          )
+          .join("");
+      }
     }
 
     renderSamplesTable();

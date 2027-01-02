@@ -245,7 +245,7 @@
 
 .picks-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr));
   gap: var(--sp-4);
 }
 
@@ -271,6 +271,9 @@
     left: 0;
     top: 0;
     width: 248px;
+    height: 100dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     transform: translateX(-100%);
     transition: transform var(--dur-mid) var(--ease-out);
     box-shadow: var(--shadow-modal);

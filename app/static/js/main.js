@@ -1,7 +1,6 @@
 /** Application bootstrap, navigation, 4-style x dual-theme switcher, detail modal & shortcuts. */
 
 import {
-  applyUiStyle,
   getThemePref,
   getUiStyle,
   initAppearance,
@@ -49,11 +48,6 @@ function syncAppearanceControls({ uiStyle, themePref, effectiveTheme }) {
     btn.setAttribute("aria-label", isDark ? "切换浅色主题" : "切换深色主题");
     btn.setAttribute("title", isDark ? "切换浅色主题" : "切换深色主题");
   }
-  document.querySelectorAll("[data-ui-style-pick]").forEach((el) => {
-    const active = el.getAttribute("data-ui-style-pick") === uiStyle;
-    el.classList.toggle("active", active);
-    el.setAttribute("aria-pressed", active ? "true" : "false");
-  });
   const styleSel = document.getElementById("settingUiStyle");
   if (styleSel) styleSel.value = uiStyle;
   const themeSel = document.getElementById("settingThemePref");
@@ -380,12 +374,6 @@ function bootstrap() {
   hydrateInitialState();
   initModalHandlers();
   bindKeyboardShortcuts();
-
-  document.querySelectorAll("[data-ui-style-pick]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      applyUiStyle(btn.getAttribute("data-ui-style-pick"), true);
-    });
-  });
 
   document.getElementById("btnThemeToggle")?.addEventListener("click", () => toggleTheme());
   document.getElementById("btnManualSync")?.addEventListener("click", () => triggerManualSync());

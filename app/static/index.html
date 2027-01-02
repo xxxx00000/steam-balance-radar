@@ -106,12 +106,6 @@
           <span id="topbarStatus" class="topbar-status tabular"></span>
         </div>
         <div class="topbar-actions">
-          <div id="uiStyleSwitcher" class="style-switcher" role="group" aria-label="界面风格">
-            <button class="style-pill" type="button" data-ui-style-pick="apple" aria-pressed="false" title="Apple 精致桌面风">Apple</button>
-            <button class="style-pill" type="button" data-ui-style-pick="material3" aria-pressed="false" title="Material 3 现代动态风">M3</button>
-            <button class="style-pill" type="button" data-ui-style-pick="nothing" aria-pressed="false" title="Nothing 极客工业风">Nothing</button>
-            <button class="style-pill" type="button" data-ui-style-pick="spatial" aria-pressed="false" title="Spatial 空间玻璃风">Spatial</button>
-          </div>
           <button id="btnManualSync" class="btn btn-sm btn-has-icon" type="button">
             <span data-icon="refresh" data-icon-size="icon-sm"></span>
             <span>立即刷新</span>
@@ -193,7 +187,7 @@
           <div class="section-stack">
             <div class="card">
               <div class="form-grid">
-                <div class="field">
+                <div class="field field-wide">
                   <label for="filterSearch">关键词</label>
                   <input id="filterSearch" class="input" type="search" autocomplete="off" placeholder="AK-47、红线…" />
                 </div>
@@ -246,7 +240,7 @@
             </div>
 
             <div class="card" style="padding:0;overflow:hidden;">
-              <div class="table-wrap" style="border:none;border-radius:0;">
+              <div class="table-wrap" tabindex="0" role="region" aria-label="数据表格" style="border:none;border-radius:0;">
                 <table class="data-table">
                   <thead>
                     <tr>
@@ -326,7 +320,7 @@
             <div class="grid-2">
               <div class="card">
                 <div class="card-header"><h2 class="card-title">监控规则</h2></div>
-                <div class="table-wrap">
+                <div class="table-wrap" tabindex="0" role="region" aria-label="数据表格">
                   <table class="data-table">
                     <thead>
                       <tr><th>饰品</th><th>条件</th><th>平台</th><th class="num-col">阈值</th><th>状态</th><th class="num-col">操作</th></tr>
@@ -393,7 +387,7 @@
             </div>
 
             <div class="card" style="padding:0;overflow:hidden;">
-              <div class="table-wrap" style="border:none;border-radius:0;">
+              <div class="table-wrap" tabindex="0" role="region" aria-label="数据表格" style="border:none;border-radius:0;">
                 <table class="data-table">
                   <thead>
                     <tr>
@@ -455,12 +449,12 @@
                 </div>
               </div>
               <p id="btOverfitSummary" class="hint-line" style="margin-bottom:12px;"></p>
-              <div class="table-wrap">
+              <div class="table-wrap" tabindex="0" role="region" aria-label="数据表格">
                 <table class="data-table">
                   <thead>
                     <tr><th>评分分段</th><th class="num-col">笔数</th><th class="num-col">7天达标率</th><th class="num-col">实得均折</th><th class="num-col">亏本率</th><th class="num-col">卖出价误差</th></tr>
                   </thead>
-                  <tbody id="btScoreBandsBody"></tbody>
+                  <tbody id="btScoreBandsBody"><tr><td colspan="6" class="text-muted" style="text-align:center;padding:24px;">运行回测后展示各评分分段统计</td></tr></tbody>
                 </table>
               </div>
             </div>
@@ -476,12 +470,12 @@
                 </div>
                 <span id="btSamplesMeta" class="hint-line tabular"></span>
               </div>
-              <div class="table-wrap">
+              <div class="table-wrap" tabindex="0" role="region" aria-label="数据表格">
                 <table class="data-table">
                   <thead>
                     <tr><th>饰品 / 周期</th><th class="num-col">买入价</th><th class="num-col">7日可成交价</th><th class="num-col">预测 → 实际</th><th class="num-col">评分/等级</th><th>结果</th></tr>
                   </thead>
-                  <tbody id="btSamplesBody"></tbody>
+                  <tbody id="btSamplesBody"><tr><td colspan="6" class="text-muted" style="text-align:center;padding:24px;">运行回测后展示分组明细样本</td></tr></tbody>
                 </table>
               </div>
             </div>
@@ -491,7 +485,7 @@
                 <h2 class="card-title">7 天实盘追踪案例</h2>
                 <span class="hint-line tabular">胜率 <strong id="tcWinRate">--</strong> · 均折 <strong id="tcAvgRatio">--</strong></span>
               </div>
-              <div class="table-wrap">
+              <div class="table-wrap" tabindex="0" role="region" aria-label="数据表格">
                 <table class="data-table">
                   <thead>
                     <tr><th>饰品 / 周期</th><th class="num-col">买入价</th><th class="num-col">预测折</th><th class="num-col">当前/结算折</th><th>状态</th><th class="num-col">操作</th></tr>
@@ -514,7 +508,7 @@
                 </div>
                 <button id="btnSettingsSync" class="btn btn-sm" type="button">立即同步行情</button>
               </div>
-              <div class="form-grid">
+              <div class="form-grid form-grid-wide">
                 <div class="field">
                   <label for="settingUiStyle">界面风格</label>
                   <select id="settingUiStyle" class="select">

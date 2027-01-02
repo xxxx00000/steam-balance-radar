@@ -18,6 +18,7 @@ html {
   -moz-osx-font-smoothing: grayscale;
   background-color: var(--bg-canvas);
   color: var(--text-primary);
+  scroll-padding-block-start: calc(var(--topbar-h) + 16px);
 }
 
 @media (pointer: fine) {

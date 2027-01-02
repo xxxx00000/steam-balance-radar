@@ -208,16 +208,14 @@
   color: var(--md-on-primary);
 }
 
-[data-ui-style="material3"] .seg-group,
-[data-ui-style="material3"] .style-switcher {
+[data-ui-style="material3"] .seg-group {
   background: transparent;
   border: none;
   gap: 4px;
   padding: 0;
 }
 
-[data-ui-style="material3"] .seg-btn,
-[data-ui-style="material3"] .style-pill {
+[data-ui-style="material3"] .seg-btn {
   background-color: var(--md-surface-high);
   color: var(--text-secondary);
   border-radius: 10px;
@@ -225,9 +223,7 @@
   padding: 0 13px;
 }
 
-[data-ui-style="material3"] .seg-btn.active,
-[data-ui-style="material3"] .style-pill.active,
-html[data-ui-style="material3"] .style-pill[data-ui-style-pick="material3"] {
+[data-ui-style="material3"] .seg-btn.active {
   background-color: var(--md-primary-container);
   color: var(--md-on-primary-container);
   border-radius: var(--radius-full);
