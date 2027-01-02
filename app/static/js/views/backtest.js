@@ -1,8 +1,16 @@
-/** Backtest & Validation view — 7d live test cases + rolling historical cohort analysis. */
+/** Backtest & Validation view — consumes headless backtestService. */
 
-import { apiFetch } from "../core/api.js";
 import { escapeHtml, fmtCny, fmtDate, fmtPct, fmtRatio, fmtZhe, ratioToneClass } from "../core/format.js";
 import { getState, setState } from "../core/store.js";
+import {
+  captureTopCases,
+  deleteTestCase,
+  enrichHistory,
+  fetchTestCases,
+  runRollingBacktest,
+  settleDueCases,
+  settleTestCase,
+} from "../services/backtestService.js";
 import { confirmDialog } from "../components/modal.js";
 import { showToast } from "../components/toast.js";
 
@@ -19,9 +27,7 @@ function renderHistoryProgress(hp = {}) {
 export async function loadTestCases() {
   const tbody = document.getElementById("testCasesBody");
   try {
-    const res = await apiFetch("/api/backtest/cases");
-    const cases = res.cases || [];
-    const sum = res.summary || {};
+    const { cases, summary: sum } = await fetchTestCases();
     const setT = (id, v) => {
       const el = document.getElementById(id);
       if (el) el.textContent = v;
@@ -69,10 +75,7 @@ export async function loadTestCases() {
     tbody.querySelectorAll("[data-settle-case]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         try {
-          await apiFetch(`/api/backtest/cases/${btn.getAttribute("data-settle-case")}/settle`, {
-            method: "POST",
-            body: { verify_live_steam: true },
-          });
+          await settleTestCase(btn.getAttribute("data-settle-case"), true);
           showToast("案例已结算", "good");
           loadTestCases();
         } catch (err) {
@@ -89,7 +92,7 @@ export async function loadTestCases() {
           confirmLabel: "删除案例",
         });
         if (!ok) return;
-        await apiFetch(`/api/backtest/cases/${btn.getAttribute("data-del-case")}`, { method: "DELETE" });
+        await deleteTestCase(btn.getAttribute("data-del-case"));
         showToast("已删除案例", "good");
         loadTestCases();
       });
@@ -140,11 +143,7 @@ export async function runHistoricalBacktest() {
   if (btn) btn.disabled = true;
 
   try {
-    const res = await apiFetch("/api/backtest/historical", {
-      method: "POST",
-      body: { hold_days: 7, goal, max_success_ratio: maxRatio },
-    });
-    setState({ lastBtData: res });
+    const res = await runRollingBacktest({ hold_days: 7, goal, max_success_ratio: maxRatio });
     renderHistoryProgress(res.history_progress);
 
     const rec = res.recommended_cohort || {};
@@ -196,12 +195,8 @@ export async function runHistoricalBacktest() {
 
 export function bindBacktestEvents() {
   document.getElementById("btnCaptureTop3")?.addEventListener("click", async () => {
-    const s = getState();
     try {
-      const res = await apiFetch("/api/backtest/cases/capture-top", {
-        method: "POST",
-        body: { top_n: 3, budget: s.budget, goal: s.goal, platform: s.platform, max_ratio: s.maxRatio },
-      });
+      const res = await captureTopCases(3);
       showToast(`已收录 ${res.captured_count || 0} 个验证案例`, "good");
       loadTestCases();
     } catch (err) {
@@ -210,7 +205,7 @@ export function bindBacktestEvents() {
   });
 
   document.getElementById("btnSettleDue")?.addEventListener("click", async () => {
-    const res = await apiFetch("/api/backtest/cases/settle-due", { method: "POST" });
+    const res = await settleDueCases();
     showToast(`已结算 ${res.settled_count || 0} 个到期案例`, "good");
     loadTestCases();
   });
@@ -221,7 +216,7 @@ export function bindBacktestEvents() {
     const btn = document.getElementById("btnEnrichHistory");
     if (btn) btn.disabled = true;
     try {
-      const res = await apiFetch("/api/backtest/enrich-history", { method: "POST", body: { limit: 15 } });
+      const res = await enrichHistory(15);
       showToast(res.message || "历史曲线扩充完成", "good");
       runHistoricalBacktest();
     } catch (err) {

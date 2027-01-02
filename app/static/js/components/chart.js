@@ -1,4 +1,6 @@
-/** High-DPI theme-aware Canvas multi-platform trend chart with 7d avg dashed guide. */
+/** High-DPI style- & theme-aware Canvas multi-platform trend chart with 7d avg dashed guide. */
+
+import { getUiStyle } from "../core/appearance.js";
 
 function readVar(name, fallback) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
@@ -9,9 +11,10 @@ export function renderTrendChart(canvas, candles = [], avg7d = null) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
 
+  const isNothing = getUiStyle() === "nothing";
   const rect = canvas.parentElement?.getBoundingClientRect();
   const w = Math.max(300, Math.floor((rect?.width || 680) - 16));
-  const h = Math.max(180, Math.floor((rect?.height || 260) - 16));
+  const h = Math.max(164, Math.floor((rect?.height || 210) - 16));
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   canvas.width = w * dpr;
   canvas.height = h * dpr;
@@ -19,19 +22,20 @@ export function renderTrendChart(canvas, candles = [], avg7d = null) {
   canvas.style.height = `${h}px`;
   ctx.scale(dpr, dpr);
 
-  const bgText = readVar("--text-muted", "#6f6d65");
-  const gridColor = readVar("--border-hairline", "rgba(0,0,0,0.1)");
-  const steamColor = readVar("--accent", "#0f766e");
-  const uuypColor = readVar("--signal-good", "#15803d");
-  const buffColor = readVar("--signal-warn", "#b45309");
-  const c5Color = readVar("--signal-info", "#0369a1");
+  const bgText = readVar("--chart-text", readVar("--text-muted", "#6f6d65"));
+  const gridColor = readVar("--chart-grid", readVar("--border-hairline", "rgba(0,0,0,0.1)"));
+  const steamColor = readVar("--chart-steam", readVar("--accent", "#0f766e"));
+  const uuypColor = readVar("--chart-uuyp", readVar("--signal-good", "#15803d"));
+  const buffColor = readVar("--chart-buff", readVar("--signal-warn", "#b45309"));
+  const c5Color = readVar("--chart-c5", readVar("--signal-info", "#0369a1"));
+  const chartFont = readVar("--chart-font", 'ui-monospace, "Cascadia Mono", Consolas, monospace');
 
   ctx.clearRect(0, 0, w, h);
   if (!candles.length) {
     ctx.fillStyle = bgText;
-    ctx.font = "13px system-ui, sans-serif";
+    ctx.font = `12px ${chartFont}`;
     ctx.textAlign = "center";
-    ctx.fillText("暂无历史 K 线数据", w / 2, h / 2);
+    ctx.fillText(isNothing ? "[NO K-LINE DATA]" : "暂无历史 K 线数据", w / 2, h / 2);
     return;
   }
 
@@ -55,24 +59,24 @@ export function renderTrendChart(canvas, candles = [], avg7d = null) {
   const ml = 54;
   const mr = 14;
   const mt = 24;
-  const mb = 28;
+  const mb = 26;
   const pw = w - ml - mr;
   const ph = h - mt - mb;
 
   const xOf = (idx) => (ordered.length <= 1 ? ml + pw / 2 : ml + (idx / (ordered.length - 1)) * pw);
   const yOf = (val) => mt + (1 - (val - minV) / Math.max(0.01, maxV - minV)) * ph;
 
-  // Grid lines & Y labels
+  // Horizontal-only crisp grid lines & Y labels
   ctx.strokeStyle = gridColor;
   ctx.lineWidth = 1;
   ctx.fillStyle = bgText;
-  ctx.font = "11px ui-monospace, monospace";
+  ctx.font = `11px ${chartFont}`;
   ctx.textAlign = "right";
   ctx.textBaseline = "middle";
   for (let i = 0; i <= 4; i++) {
     const t = i / 4;
     const val = minV + (maxV - minV) * (1 - t);
-    const y = mt + ph * t;
+    const y = Math.round(mt + ph * t) + 0.5;
     ctx.beginPath();
     ctx.moveTo(ml, y);
     ctx.lineTo(ml + pw, y);
@@ -88,10 +92,10 @@ export function renderTrendChart(canvas, candles = [], avg7d = null) {
     ctx.fillText(String(ordered[i].candle_date).slice(5), xOf(i), mt + ph + 8);
   }
 
-  const drawLine = (key, color, width = 1.8) => {
+  const drawLine = (key, color, width = 1.8, dash = []) => {
     ctx.strokeStyle = color;
     ctx.lineWidth = width;
-    ctx.setLineDash([]);
+    ctx.setLineDash(dash);
     ctx.beginPath();
     let started = false;
     ordered.forEach((c, i) => {
@@ -110,18 +114,27 @@ export function renderTrendChart(canvas, candles = [], avg7d = null) {
       }
     });
     ctx.stroke();
+    ctx.setLineDash([]);
   };
 
-  drawLine("buff_price", buffColor, 1.4);
-  drawLine("c5_price", c5Color, 1.4);
-  drawLine("uuyp_price", uuypColor, 1.7);
-  drawLine("steam_price", steamColor, 2.2);
+  if (isNothing) {
+    // Nothing-design: differentiate series via opacity & stroke pattern first
+    drawLine("buff_price", buffColor, 1.3, [2, 3]);
+    drawLine("c5_price", c5Color, 1.3, [6, 3]);
+    drawLine("uuyp_price", uuypColor, 1.5, []);
+    drawLine("steam_price", steamColor, 2.0, []);
+  } else {
+    drawLine("buff_price", buffColor, 1.4);
+    drawLine("c5_price", c5Color, 1.4);
+    drawLine("uuyp_price", uuypColor, 1.7);
+    drawLine("steam_price", steamColor, 2.2);
+  }
 
   // Dashed Steam 7d avg reference line
   if (avg7d && Number(avg7d) > 0) {
-    const y = yOf(Number(avg7d));
-    ctx.strokeStyle = steamColor;
-    ctx.lineWidth = 1.2;
+    const y = Math.round(yOf(Number(avg7d))) + 0.5;
+    ctx.strokeStyle = isNothing ? bgText : steamColor;
+    ctx.lineWidth = 1.1;
     ctx.setLineDash([5, 4]);
     ctx.beginPath();
     ctx.moveTo(ml, y);
@@ -138,18 +151,18 @@ export function renderTrendChart(canvas, candles = [], avg7d = null) {
     ["C5", c5Color],
   ];
   let lx = ml;
-  ctx.font = "11px system-ui, sans-serif";
+  ctx.font = `11px ${chartFont}`;
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
   for (const [label, color] of items) {
     ctx.fillStyle = color;
     ctx.fillRect(lx, 8, 10, 3);
     ctx.fillStyle = bgText;
-    ctx.fillText(label, lx + 14, 9.5);
-    lx += 56;
+    ctx.fillText(isNothing ? label.toUpperCase() : label, lx + 14, 9.5);
+    lx += isNothing ? 62 : 56;
   }
   if (avg7d && Number(avg7d) > 0) {
     ctx.fillStyle = bgText;
-    ctx.fillText(`7日均价 ¥${Number(avg7d).toFixed(2)}`, lx, 9.5);
+    ctx.fillText(isNothing ? `AVG7 ¥${Number(avg7d).toFixed(2)}` : `7日均价 ¥${Number(avg7d).toFixed(2)}`, lx, 9.5);
   }
 }

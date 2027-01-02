@@ -1,15 +1,12 @@
-/** Settings view — theme, providers, IP whitelist bind, sync targets, webhook & desktop tray. */
+/** Settings view — consumes headless settingsService & appearance controller. */
 
-import { apiFetch } from "../core/api.js";
-import { setState } from "../core/store.js";
-import { applyTheme, getThemePref } from "../core/theme.js";
+import { applyTheme, applyUiStyle, getThemePref, getUiStyle } from "../core/appearance.js";
+import { bindCsqaqIp, fetchSettings, testProvider, updateSettings } from "../services/settingsService.js";
 import { showToast } from "../components/toast.js";
 
 export async function loadSettings(callbacks = {}) {
   try {
-    const res = await apiFetch("/api/settings");
-    const st = res.settings || res;
-    setState({ lastSettings: st });
+    const st = await fetchSettings();
 
     const setVal = (id, v) => {
       const el = document.getElementById(id);
@@ -20,6 +17,7 @@ export async function loadSettings(callbacks = {}) {
       if (el) el.checked = Boolean(v);
     };
 
+    setVal("settingUiStyle", getUiStyle());
     setVal("settingThemePref", getThemePref());
     setVal("settingProviderMode", st.provider_mode || "demo");
     setVal("settingPollMinutes", st.poll_interval_minutes ?? 15);
@@ -62,7 +60,7 @@ export async function saveSettings(callbacks = {}) {
   if (sKey) payload.steamdt_api_key = sKey;
 
   try {
-    await apiFetch("/api/settings", { method: "PUT", body: payload });
+    await updateSettings(payload);
     if (cTok) document.getElementById("settingCsqaqToken").value = "";
     if (sKey) document.getElementById("settingSteamdtKey").value = "";
     showToast("设置已保存", "good");
@@ -73,6 +71,10 @@ export async function saveSettings(callbacks = {}) {
 }
 
 export function bindSettingsEvents(callbacks = {}) {
+  document.getElementById("settingUiStyle")?.addEventListener("change", (e) => {
+    applyUiStyle(e.target.value, true);
+  });
+
   document.getElementById("settingThemePref")?.addEventListener("change", (e) => {
     applyTheme(e.target.value, true);
   });
@@ -85,10 +87,7 @@ export function bindSettingsEvents(callbacks = {}) {
   document.getElementById("btnTestCsqaq")?.addEventListener("click", async () => {
     const token = document.getElementById("settingCsqaqToken")?.value?.trim() || "";
     try {
-      const res = await apiFetch("/api/settings/test-provider", {
-        method: "POST",
-        body: { provider: "csqaq", token },
-      });
+      const res = await testProvider("csqaq", token);
       showToast(res.message || (res.ok ? "CSQAQ 连接成功" : "CSQAQ 连接失败"), res.ok ? "good" : "danger");
     } catch (err) {
       showToast(`测试失败：${err.message}`, "danger");
@@ -98,10 +97,7 @@ export function bindSettingsEvents(callbacks = {}) {
   document.getElementById("btnTestSteamdt")?.addEventListener("click", async () => {
     const token = document.getElementById("settingSteamdtKey")?.value?.trim() || "";
     try {
-      const res = await apiFetch("/api/settings/test-provider", {
-        method: "POST",
-        body: { provider: "steamdt", token },
-      });
+      const res = await testProvider("steamdt", token);
       showToast(res.message || (res.ok ? "SteamDT 连接成功" : "SteamDT 连接失败"), res.ok ? "good" : "danger");
     } catch (err) {
       showToast(`测试失败：${err.message}`, "danger");
@@ -112,7 +108,7 @@ export function bindSettingsEvents(callbacks = {}) {
     const btn = document.getElementById("btnBindCsqaqIp");
     if (btn) btn.disabled = true;
     try {
-      const res = await apiFetch("/api/settings/bind-csqaq-ip", { method: "POST" });
+      const res = await bindCsqaqIp();
       showToast(res.message || "IP 白名单已刷新", res.ok ? "good" : "danger");
       loadSettings(callbacks);
     } catch (err) {
@@ -122,5 +118,7 @@ export function bindSettingsEvents(callbacks = {}) {
     }
   });
 
-  document.getElementById("btnSettingsSync")?.addEventListener("click", () => callbacks.onManualSync?.());
+  document.getElementById("btnSettingsSync")?.addEventListener("click", () => {
+    callbacks.onManualSync?.();
+  });
 }

@@ -1,28 +1,23 @@
-/** Full Market table view with server-side filters, sorting, and pagination. */
+/** Full Market table view — consumes headless marketService & store. */
 
-import { apiFetch } from "../core/api.js";
 import { escapeHtml, fmtCny, fmtRatio, fmtZhe, ratioToneClass } from "../core/format.js";
 import { writeQueryState } from "../core/router.js";
 import { getState, setState } from "../core/store.js";
+import { fetchMarketPage } from "../services/marketService.js";
 import { showToast } from "../components/toast.js";
 
 function readFilters() {
   const g = (id) => document.getElementById(id);
-  const p = new URLSearchParams();
-  const s = getState();
-  p.set("page", String(s.marketPage));
-  p.set("page_size", String(s.marketPageSize));
-  p.set("sort_by", s.marketSortBy);
-  p.set("sort_dir", s.marketSortDir);
-  if (g("filterPlatform")?.value) p.set("platform", g("filterPlatform").value);
-  if (g("filterMinPrice")?.value) p.set("min_price", g("filterMinPrice").value);
-  if (g("filterMaxPrice")?.value) p.set("max_price", g("filterMaxPrice").value);
-  if (g("filterMaxRatio")?.value) p.set("max_ratio", g("filterMaxRatio").value);
-  if (g("filterMinTier")?.value) p.set("min_liquidity_tier", g("filterMinTier").value);
-  if (g("filterMinVolume")?.value) p.set("min_volume", g("filterMinVolume").value);
-  if (g("filterSearch")?.value?.trim()) p.set("search", g("filterSearch").value.trim());
-  if (g("filterHideHighRisk")?.checked) p.set("hide_high_risk", "true");
-  return p;
+  return {
+    platform: g("filterPlatform")?.value || "",
+    min_price: g("filterMinPrice")?.value || "",
+    max_price: g("filterMaxPrice")?.value || "",
+    max_ratio: g("filterMaxRatio")?.value || "",
+    min_liquidity_tier: g("filterMinTier")?.value || "",
+    min_volume: g("filterMinVolume")?.value || "",
+    search: g("filterSearch")?.value?.trim() || "",
+    hide_high_risk: Boolean(g("filterHideHighRisk")?.checked),
+  };
 }
 
 export async function loadRecommendations(resetPage = false, callbacks = {}) {
@@ -31,11 +26,8 @@ export async function loadRecommendations(resetPage = false, callbacks = {}) {
   if (tbody) tbody.innerHTML = `<tr><td colspan="9" class="text-muted" style="text-align:center;padding:24px;">正在加载行情…</td></tr>`;
 
   try {
-    const qs = readFilters();
-    const res = await apiFetch(`/api/market/recommendations?${qs.toString()}`, { abortKey: "market" });
+    const res = await fetchMarketPage(readFilters());
     const items = res.items || [];
-    setState({ lastMarketItems: items });
-
     const pg = res.pagination || {};
     const pageInfo = document.getElementById("pageInfo");
     const prevBtn = document.getElementById("btnPrevPage");

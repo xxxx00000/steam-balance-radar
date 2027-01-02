@@ -1,7 +1,14 @@
-/** Price Alerts view — rules CRUD, evaluation trigger, and event feed. */
+/** Price Alerts view — consumes headless alertsService. */
 
-import { apiFetch } from "../core/api.js";
 import { escapeHtml, fmtDateTime, platformLabel } from "../core/format.js";
+import {
+  createAlertRule,
+  deleteAlertRule,
+  evaluateAlerts,
+  fetchAlerts,
+  markAllAlertsRead,
+  toggleAlertRule,
+} from "../services/alertsService.js";
 import { confirmDialog } from "../components/modal.js";
 import { showToast } from "../components/toast.js";
 
@@ -19,18 +26,14 @@ function updateNavBadge(unread) {
     b.textContent = String(unread);
   } else {
     b.hidden = true;
+    b.textContent = "0";
   }
 }
 
 export async function loadAlerts() {
   try {
-    const [rulesRes, eventsRes] = await Promise.all([
-      apiFetch("/api/alerts/rules"),
-      apiFetch("/api/alerts/events?limit=80"),
-    ]);
-    const rules = rulesRes.rules || [];
-    const events = eventsRes.events || [];
-    updateNavBadge(Number(eventsRes.unread_count || 0));
+    const { rules, events, unread_count } = await fetchAlerts(80);
+    updateNavBadge(unread_count);
 
     const rBody = document.getElementById("alertRulesBody");
     if (rBody) {
@@ -61,7 +64,7 @@ export async function loadAlerts() {
           btn.addEventListener("click", async () => {
             const id = btn.getAttribute("data-toggle-rule");
             const next = btn.getAttribute("data-enabled") !== "1";
-            await apiFetch(`/api/alerts/rules/${id}`, { method: "PATCH", body: { enabled: next } });
+            await toggleAlertRule(id, next);
             showToast(next ? "规则已启用" : "规则已停用", "good");
             loadAlerts();
           });
@@ -75,7 +78,7 @@ export async function loadAlerts() {
               confirmLabel: "删除规则",
             });
             if (!ok) return;
-            await apiFetch(`/api/alerts/rules/${btn.getAttribute("data-del-rule")}`, { method: "DELETE" });
+            await deleteAlertRule(btn.getAttribute("data-del-rule"));
             showToast("规则已删除", "good");
             loadAlerts();
           });
@@ -121,10 +124,7 @@ export function bindAlertEvents() {
       return;
     }
     try {
-      await apiFetch("/api/alerts/rules", {
-        method: "POST",
-        body: { market_hash_name: mhn, rule_type: ruleType, platform, threshold, note },
-      });
+      await createAlertRule({ market_hash_name: mhn, rule_type: ruleType, platform, threshold, note });
       showToast("预警规则已创建", "good");
       const nEl = document.getElementById("alertNote");
       if (nEl) nEl.value = "";
@@ -136,7 +136,7 @@ export function bindAlertEvents() {
 
   document.getElementById("btnEvalAlerts")?.addEventListener("click", async () => {
     try {
-      const res = await apiFetch("/api/alerts/evaluate", { method: "POST" });
+      const res = await evaluateAlerts();
       showToast(`评估完成，新触发 ${res.triggered_count || 0} 条`, "good");
       loadAlerts();
     } catch (err) {
@@ -145,7 +145,7 @@ export function bindAlertEvents() {
   });
 
   document.getElementById("btnReadAllAlerts")?.addEventListener("click", async () => {
-    await apiFetch("/api/alerts/events/read-all", { method: "POST" });
+    await markAllAlertsRead();
     showToast("已全部标为已读", "good");
     loadAlerts();
   });

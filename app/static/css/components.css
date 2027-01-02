@@ -894,3 +894,52 @@
   flex-wrap: wrap;
   gap: var(--sp-2);
 }
+
+/* Topbar UI Style Switcher */
+.style-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.style-pill {
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out), border-radius var(--dur-fast) var(--ease-out);
+}
+
+.style-pill.active,
+html[data-ui-style="apple"] .style-pill[data-ui-style-pick="apple"],
+html[data-ui-style="material3"] .style-pill[data-ui-style-pick="material3"],
+html[data-ui-style="nothing"] .style-pill[data-ui-style-pick="nothing"],
+html[data-ui-style="spatial"] .style-pill[data-ui-style-pick="spatial"] {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  font-weight: 650;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+@media (hover: hover) {
+  .style-pill:not(.active):hover {
+    color: var(--text-primary);
+    background-color: var(--bg-hover);
+  }
+}
+
+@media (max-width: 720px) {
+  .style-switcher {
+    display: none;
+  }
+}

@@ -1,10 +1,24 @@
-/** Application bootstrap, navigation, detail modal, Steam live verify & theme coordination. */
+/** Application bootstrap, navigation, 4-style x dual-theme switcher, detail modal & shortcuts. */
 
-import { apiFetch } from "./core/api.js";
-import { escapeHtml, fmtCny, fmtDateTime, fmtRatio, fmtZhe, ratioToneClass } from "./core/format.js";
+import {
+  applyUiStyle,
+  getThemePref,
+  getUiStyle,
+  initAppearance,
+  onAppearanceChange,
+  resolveEffectiveTheme,
+  toggleTheme,
+} from "./core/appearance.js";
+import { escapeHtml, fmtCny, fmtDateTime, fmtRatio, fmtZhe } from "./core/format.js";
 import { readQueryState, VALID_TABS, writeQueryState } from "./core/router.js";
 import { getState, setState } from "./core/store.js";
-import { getThemePref, initTheme, onThemeChange, resolveEffectiveTheme, toggleTheme } from "./core/theme.js";
+import { createTestCase } from "./services/backtestService.js";
+import {
+  fetchItemDetail,
+  fetchWarmCatalogOptions,
+  triggerManualSync as syncMarketNow,
+  verifyItemSteam,
+} from "./services/marketService.js";
 import { renderTrendChart } from "./components/chart.js";
 import { iconSvg } from "./components/icons.js";
 import { initModalHandlers, openModal } from "./components/modal.js";
@@ -16,6 +30,8 @@ import { bindMarketEvents, loadRecommendations } from "./views/market.js";
 import { bindSettingsEvents, loadSettings } from "./views/settings.js";
 import { bindSmartEvents, loadSmartPicks } from "./views/smart.js";
 
+const TAB_ORDER = ["smart", "recommendations", "alerts", "holdings", "backtest", "settings"];
+
 const TAB_TITLES = {
   smart: "智能推荐",
   recommendations: "全部行情",
@@ -25,13 +41,23 @@ const TAB_TITLES = {
   settings: "偏好设置",
 };
 
-function updateThemeButton(effTheme) {
+function syncAppearanceControls({ uiStyle, themePref, effectiveTheme }) {
+  const isDark = effectiveTheme === "dark";
   const btn = document.getElementById("btnThemeToggle");
-  if (!btn) return;
-  const isDark = effTheme === "dark";
-  btn.innerHTML = iconSvg(isDark ? "sun" : "moon");
-  btn.setAttribute("aria-label", isDark ? "切换浅色主题" : "切换深色主题");
-  btn.setAttribute("title", isDark ? "切换浅色主题" : "切换深色主题");
+  if (btn) {
+    btn.innerHTML = iconSvg(isDark ? "sun" : "moon");
+    btn.setAttribute("aria-label", isDark ? "切换浅色主题" : "切换深色主题");
+    btn.setAttribute("title", isDark ? "切换浅色主题" : "切换深色主题");
+  }
+  document.querySelectorAll("[data-ui-style-pick]").forEach((el) => {
+    const active = el.getAttribute("data-ui-style-pick") === uiStyle;
+    el.classList.toggle("active", active);
+    el.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+  const styleSel = document.getElementById("settingUiStyle");
+  if (styleSel) styleSel.value = uiStyle;
+  const themeSel = document.getElementById("settingThemePref");
+  if (themeSel) themeSel.value = themePref;
 }
 
 function updateTopbarSummary(s = {}) {
@@ -77,7 +103,7 @@ function populateItemSelects(items = []) {
 }
 
 function renderDetailModal(item, candles = []) {
-  setState({ detailItem: item, detailCandles: candles });
+  if (!item) return;
   document.getElementById("modalItemTitle").textContent = item.name_cn || item.market_hash_name;
   document.getElementById("modalItemSub").textContent = item.market_hash_name;
 
@@ -160,7 +186,7 @@ async function openItemDetail(marketHashName) {
   try {
     openModal("detailModal");
     document.getElementById("modalItemTitle").textContent = "正在加载饰品详情…";
-    const res = await apiFetch(`/api/market/items/${encodeURIComponent(marketHashName)}`);
+    const res = await fetchItemDetail(marketHashName);
     renderDetailModal(res.item, res.candles || []);
   } catch (err) {
     showToast(`详情加载失败：${err.message}`, "danger");
@@ -173,10 +199,9 @@ async function verifyCurrentItemSteam() {
   const btn = document.getElementById("btnVerifySteam");
   if (btn) btn.disabled = true;
   try {
-    const res = await apiFetch(`/api/market/items/${encodeURIComponent(item.market_hash_name)}/verify-steam`, {
-      method: "POST",
-    });
-    renderDetailModal(res.item || item, res.candles || getState().detailCandles);
+    const res = await verifyItemSteam(item.market_hash_name);
+    const st = getState();
+    renderDetailModal(st.detailItem, st.detailCandles);
     showToast(res.message || "Steam 报价核验完成", res.ok === false ? "warn" : "good");
   } catch (err) {
     showToast(`核验失败：${err.message}`, "danger");
@@ -204,17 +229,14 @@ async function createCaseFromItem(item) {
   if (!item) return;
   const s = getState();
   try {
-    await apiFetch("/api/backtest/cases", {
-      method: "POST",
-      body: {
-        market_hash_name: item.market_hash_name,
-        buy_platform: item.best_platform || "uuyp",
-        buy_price: item.best_buy_price,
-        quantity: 1,
-        hold_days: 7,
-        goal: s.goal,
-        max_ratio: s.maxRatio,
-      },
+    await createTestCase({
+      market_hash_name: item.market_hash_name,
+      buy_platform: item.best_platform || "uuyp",
+      buy_price: item.best_buy_price,
+      quantity: 1,
+      hold_days: 7,
+      goal: s.goal,
+      max_ratio: s.maxRatio,
     });
     showToast(`已加入 7 天追踪：「${item.name_cn}」`, "good");
   } catch (err) {
@@ -237,7 +259,7 @@ async function triggerManualSync() {
   if (btn) btn.disabled = true;
   if (sBtn) sBtn.disabled = true;
   try {
-    const res = await apiFetch("/api/settings/sync", { method: "POST" });
+    const res = await syncMarketNow();
     showToast(res.message || "同步完成", res.ok ? "good" : "danger");
     await loadSettings(callbacks);
     const tab = getState().activeTab;
@@ -298,28 +320,72 @@ function hydrateInitialState() {
   setState({
     activeTab: qs.tab,
     goal: qs.goal || savedGoal || "safe",
-    maxRatio: qs.maxRatio && Number.isFinite(qs.maxRatio) ? qs.maxRatio : Number.isFinite(savedRatio) && savedRatio >= 0.65 ? savedRatio : 0.80,
-    budget: qs.budget && Number.isFinite(qs.budget) ? qs.budget : Number.isFinite(savedBudget) && savedBudget >= 20 ? savedBudget : 500,
+    maxRatio:
+      qs.maxRatio && Number.isFinite(qs.maxRatio)
+        ? qs.maxRatio
+        : Number.isFinite(savedRatio) && savedRatio >= 0.65
+        ? savedRatio
+        : 0.80,
+    budget:
+      qs.budget && Number.isFinite(qs.budget)
+        ? qs.budget
+        : Number.isFinite(savedBudget) && savedBudget >= 20
+        ? savedBudget
+        : 500,
     platform: qs.platform || "best",
     marketPage: qs.page || 1,
   });
 }
 
+function bindKeyboardShortcuts() {
+  document.addEventListener("keydown", (e) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    const tag = (document.activeElement?.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === ",") {
+      e.preventDefault();
+      switchTab("settings");
+      return;
+    }
+    const num = Number(e.key);
+    if (num >= 1 && num <= TAB_ORDER.length && !e.shiftKey && !e.altKey) {
+      e.preventDefault();
+      switchTab(TAB_ORDER[num - 1]);
+    }
+  });
+}
+
 function bootstrap() {
-  initTheme();
+  initAppearance();
   injectStaticIcons();
-  updateThemeButton(resolveEffectiveTheme(getThemePref()));
-  onThemeChange((eff) => {
-    updateThemeButton(eff);
-    const themeSel = document.getElementById("settingThemePref");
-    if (themeSel) themeSel.value = getThemePref();
+  syncAppearanceControls({
+    uiStyle: getUiStyle(),
+    themePref: getThemePref(),
+    effectiveTheme: resolveEffectiveTheme(getThemePref()),
+  });
+
+  onAppearanceChange((ap) => {
+    syncAppearanceControls(ap);
     if (getState().detailItem && document.getElementById("detailModal")?.classList.contains("open")) {
-      renderTrendChart(document.getElementById("modalTrendCanvas"), getState().detailCandles, getState().detailItem.steam_avg_7d);
+      window.requestAnimationFrame(() => {
+        renderTrendChart(
+          document.getElementById("modalTrendCanvas"),
+          getState().detailCandles,
+          getState().detailItem.steam_avg_7d
+        );
+      });
     }
   });
 
   hydrateInitialState();
   initModalHandlers();
+  bindKeyboardShortcuts();
+
+  document.querySelectorAll("[data-ui-style-pick]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      applyUiStyle(btn.getAttribute("data-ui-style-pick"), true);
+    });
+  });
 
   document.getElementById("btnThemeToggle")?.addEventListener("click", () => toggleTheme());
   document.getElementById("btnManualSync")?.addEventListener("click", () => triggerManualSync());
@@ -347,9 +413,8 @@ function bootstrap() {
   bindBacktestEvents();
   bindSettingsEvents(callbacks);
 
-  // Warm settings summary & item dropdowns softly
   loadSettings(callbacks);
-  apiFetch("/api/market/recommendations?page=1&page_size=60").then((r) => populateItemSelects(r.items || [])).catch(() => {});
+  fetchWarmCatalogOptions(60).then((items) => populateItemSelects(items)).catch(() => {});
 
   switchTab(getState().activeTab, false);
 }

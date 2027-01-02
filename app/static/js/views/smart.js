@@ -1,9 +1,9 @@
-/** Smart Picks workbench view — thermometer, 4 tracks, 7 tiers, budget plan & 4-cell cards. */
+/** Smart Picks workbench view — consumes headless marketService & store. */
 
-import { apiFetch } from "../core/api.js";
-import { escapeHtml, fmtCny, fmtPct, fmtRatio, fmtZhe, ratioToneClass } from "../core/format.js";
+import { escapeHtml, fmtCny, fmtPct, fmtZhe, ratioToneClass } from "../core/format.js";
 import { writeQueryState } from "../core/router.js";
 import { getState, setState } from "../core/store.js";
+import { fetchSmartPicks } from "../services/marketService.js";
 import { iconSvg } from "../components/icons.js";
 import { showToast } from "../components/toast.js";
 
@@ -189,19 +189,10 @@ export async function loadSmartPicks(callbacks = {}) {
   const grid = document.getElementById("smartPicksGrid");
   const nearBox = document.getElementById("nearMissSection");
   const nearGrid = document.getElementById("nearMissGrid");
-  if (grid) grid.innerHTML = `<div class="empty-state"><h3>正在筛选硬通货…</h3></div>`;
+  if (grid) grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><h3>正在筛选硬通货…</h3></div>`;
 
   try {
-    const qs = new URLSearchParams({
-      budget: String(s.budget),
-      goal: s.goal,
-      platform: s.platform,
-      max_ratio: s.maxRatio.toFixed(2),
-      include_cheap_cases: String(Boolean(s.includeCheapCases)),
-    });
-    const res = await apiFetch(`/api/market/smart-picks?${qs.toString()}`, { abortKey: "smart" });
-    setState({ lastSmartPicks: [...(res.picks || []), ...(res.near_miss_picks || [])] });
-
+    const res = await fetchSmartPicks();
     renderThermometer(res.market_thermometer || {}, s.maxRatio);
     updateTierCounts(res.discount_tier_counts || []);
     renderBudgetPlan(res.budget_plan);

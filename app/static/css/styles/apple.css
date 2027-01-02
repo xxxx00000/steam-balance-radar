@@ -1,0 +1,191 @@
+/* ==========================================================================
+   Style 1: Apple 精致桌面风 (apple-design + macOS HIG + Liquid Glass layer discipline)
+   - SplitView 224px Liquid Glass sidebar + Unified frosted topbar
+   - Opaque grouped content cards, concentric radii (14 / 10 / 8 px), Apple hairline
+   - Authentic macOS semantic tokens & elevated segmented thumb
+   ========================================================================== */
+
+[data-ui-style="apple"] {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei", sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Segoe UI", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-full: 999px;
+
+  --sidebar-w: 224px;
+  --topbar-h: 54px;
+  --dur-fast: 180ms;
+  --dur-mid: 300ms;
+  --ease-out: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+[data-ui-style="apple"][data-theme="light"] {
+  --bg-canvas: #f2f2f7;
+  --bg-surface: #ffffff;
+  --bg-subtle: rgba(120, 120, 128, 0.12);
+  --bg-elevated: #f9f9fb;
+  --bg-sidebar: rgba(242, 242, 247, 0.72);
+  --bg-hover: rgba(120, 120, 128, 0.12);
+  --bg-active: rgba(0, 122, 255, 0.14);
+
+  --text-primary: #000000;
+  --text-secondary: rgba(60, 60, 67, 0.73);
+  --text-muted: rgba(60, 60, 67, 0.76);
+  --text-inverse: #ffffff;
+
+  --accent: #0071ec;
+  --accent-hover: #0062ce;
+  --accent-soft: rgba(0, 122, 255, 0.12);
+  --accent-text: #0062ce;
+
+  --signal-good: #1f8a3d;
+  --signal-good-bg: rgba(52, 199, 89, 0.14);
+  --signal-warn: #9c5700;
+  --signal-warn-bg: rgba(255, 149, 0, 0.15);
+  --signal-danger: #de332a;
+  --signal-danger-bg: rgba(255, 59, 48, 0.12);
+  --signal-info: #0062ce;
+  --signal-info-bg: rgba(0, 122, 255, 0.11);
+
+  --border-hairline: rgba(60, 60, 67, 0.20);
+  --border-control: rgba(60, 60, 67, 0.29);
+  --glass-bg: rgba(255, 255, 255, 0.68);
+  --glass-border: rgba(255, 255, 255, 0.72);
+  --glass-highlight: rgba(255, 255, 255, 0.85);
+  --segment-selected: #ffffff;
+  --segment-track: rgba(118, 118, 128, 0.12);
+
+  --shadow-card: 0 0 0 0.5px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-card-hover: 0 0 0 0.5px rgba(0, 113, 236, 0.28), 0 4px 14px rgba(0, 0, 0, 0.07);
+  --shadow-modal: 0 0 0 0.5px rgba(0, 0, 0, 0.12), 0 22px 54px rgba(0, 0, 0, 0.20);
+  --shadow-toast: 0 0 0 0.5px rgba(0, 0, 0, 0.10), 0 10px 30px rgba(0, 0, 0, 0.14);
+
+  --chart-steam: #0071ec;
+  --chart-uuyp: #1f8a3d;
+  --chart-buff: #c77700;
+  --chart-c5: #007eae;
+  --chart-grid: rgba(60, 60, 67, 0.15);
+  --chart-text: rgba(60, 60, 67, 0.73);
+}
+
+[data-ui-style="apple"][data-theme="dark"] {
+  --bg-canvas: #000000;
+  --bg-surface: #1c1c1e;
+  --bg-subtle: rgba(120, 120, 128, 0.24);
+  --bg-elevated: #2c2c2e;
+  --bg-sidebar: rgba(28, 28, 30, 0.72);
+  --bg-hover: rgba(120, 120, 128, 0.24);
+  --bg-active: rgba(10, 132, 255, 0.22);
+
+  --text-primary: #ffffff;
+  --text-secondary: rgba(235, 235, 245, 0.68);
+  --text-muted: rgba(235, 235, 245, 0.60);
+  --text-inverse: #ffffff;
+
+  --accent: #0974df;
+  --accent-hover: #0a84ff;
+  --accent-soft: rgba(10, 132, 255, 0.22);
+  --accent-text: #3f9eff;
+
+  --signal-good: #30d158;
+  --signal-good-bg: rgba(48, 209, 88, 0.16);
+  --signal-warn: #ff9f0a;
+  --signal-warn-bg: rgba(255, 159, 10, 0.16);
+  --signal-danger: #ff453a;
+  --signal-danger-bg: rgba(255, 69, 58, 0.16);
+  --signal-info: #64d2ff;
+  --signal-info-bg: rgba(100, 210, 255, 0.16);
+
+  --border-hairline: rgba(84, 84, 88, 0.60);
+  --border-control: rgba(235, 235, 245, 0.24);
+  --glass-bg: rgba(30, 30, 32, 0.68);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-highlight: rgba(255, 255, 255, 0.14);
+  --segment-selected: #636366;
+  --segment-track: rgba(118, 118, 128, 0.24);
+
+  --shadow-card: 0 0 0 0.5px rgba(255, 255, 255, 0.08), 0 1px 4px rgba(0, 0, 0, 0.36);
+  --shadow-card-hover: 0 0 0 0.5px rgba(63, 158, 255, 0.42), 0 6px 20px rgba(0, 0, 0, 0.48);
+  --shadow-modal: 0 0 0 0.5px rgba(255, 255, 255, 0.14), 0 24px 60px rgba(0, 0, 0, 0.68);
+  --shadow-toast: 0 0 0 0.5px rgba(255, 255, 255, 0.14), 0 12px 34px rgba(0, 0, 0, 0.55);
+
+  --chart-steam: #3f9eff;
+  --chart-uuyp: #30d158;
+  --chart-buff: #ff9f0a;
+  --chart-c5: #64d2ff;
+  --chart-grid: rgba(235, 235, 245, 0.13);
+  --chart-text: rgba(235, 235, 245, 0.66);
+}
+
+/* Liquid Glass ONLY on functional layer (sidebar, unified topbar, toast, modal) */
+[data-ui-style="apple"] .sidebar {
+  background-color: var(--glass-bg);
+  -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  backdrop-filter: blur(24px) saturate(1.4);
+  border-right: 0.5px solid var(--border-hairline);
+}
+
+[data-ui-style="apple"] .topbar {
+  background-color: var(--glass-bg);
+  -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  backdrop-filter: blur(24px) saturate(1.4);
+  border-bottom: 0.5px solid var(--border-hairline);
+  box-shadow: inset 0 -1px 0 var(--glass-highlight);
+}
+
+[data-ui-style="apple"] .seg-group,
+[data-ui-style="apple"] .style-switcher {
+  background-color: var(--segment-track);
+  border-color: transparent;
+  padding: 3px;
+  border-radius: 10px;
+}
+
+[data-ui-style="apple"] .seg-btn,
+[data-ui-style="apple"] .style-pill {
+  border-radius: 7px;
+}
+
+[data-ui-style="apple"] .seg-btn.active,
+[data-ui-style="apple"] .style-pill.active,
+html[data-ui-style="apple"] .style-pill[data-ui-style-pick="apple"] {
+  background-color: var(--segment-selected);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+}
+
+[data-ui-style="apple"] .pick-ratio {
+  font-family: var(--font-display);
+  letter-spacing: -0.025em;
+}
+
+[data-ui-style="apple"] .btn-primary {
+  background-color: var(--accent);
+  color: #fff;
+  box-shadow: 0 1px 2px rgba(0, 113, 236, 0.25);
+}
+
+[data-ui-style="apple"] .toast {
+  background-color: var(--glass-bg);
+  -webkit-backdrop-filter: blur(22px) saturate(1.4);
+  backdrop-filter: blur(22px) saturate(1.4);
+  border-radius: var(--radius-full);
+  padding: 9px 18px;
+}
+
+[data-ui-style="apple"] .modal {
+  border-radius: 18px;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  [data-ui-style="apple"] .sidebar,
+  [data-ui-style="apple"] .topbar,
+  [data-ui-style="apple"] .toast {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background-color: var(--bg-elevated);
+  }
+}

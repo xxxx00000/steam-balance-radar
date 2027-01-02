@@ -1,6 +1,15 @@
-/** Accessible aria-live="polite" toast notifications. */
+/** Accessible aria-live="polite" toast notifications (style-aware for Nothing bracket format). */
+
+import { getUiStyle } from "../core/appearance.js";
 
 let regionEl = null;
+
+const NOTHING_PREFIX = {
+  good: "[OK] ",
+  warn: "[WARN] ",
+  danger: "[ERROR] ",
+  info: "[INFO] ",
+};
 
 function ensureRegion() {
   if (!regionEl) regionEl = document.getElementById("toastRegion");
@@ -13,7 +22,8 @@ export function showToast(message, tone = "info", durationMs = 3200) {
   const el = document.createElement("div");
   el.className = `toast toast-${tone}`;
   el.setAttribute("role", "status");
-  el.textContent = String(message || "");
+  const text = String(message || "");
+  el.textContent = getUiStyle() === "nothing" ? `${NOTHING_PREFIX[tone] || "[INFO] "}${text}` : text;
   region.appendChild(el);
   window.setTimeout(() => {
     el.remove();

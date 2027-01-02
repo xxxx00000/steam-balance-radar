@@ -1,8 +1,14 @@
-/** Holdings T+7 cooldown ledger view with dual-price exit guidance & quick-fill sell modal. */
+/** Holdings T+7 cooldown ledger view — consumes headless holdingsService. */
 
-import { apiFetch } from "../core/api.js";
 import { escapeHtml, fmtCny, fmtCountdown, fmtZhe, platformLabel, ratioToneClass } from "../core/format.js";
-import { getState, setState } from "../core/store.js";
+import { getState } from "../core/store.js";
+import {
+  createHolding,
+  deleteHolding,
+  fetchHoldings,
+  sellHolding,
+  updateHolding,
+} from "../services/holdingsService.js";
 import { closeModal, confirmDialog, openModal } from "../components/modal.js";
 import { showToast } from "../components/toast.js";
 
@@ -11,10 +17,7 @@ let currentSellHolding = null;
 export async function loadHoldings() {
   const tbody = document.getElementById("holdingsTableBody");
   try {
-    const res = await apiFetch("/api/holdings");
-    const items = res.holdings || [];
-    const sum = res.summary || {};
-    setState({ lastHoldings: items });
+    const { holdings: items, summary: sum } = await fetchHoldings();
 
     const setText = (id, v) => {
       const el = document.getElementById(id);
@@ -103,7 +106,7 @@ export async function loadHoldings() {
           confirmLabel: "删除记录",
         });
         if (!ok) return;
-        await apiFetch(`/api/holdings/${btn.getAttribute("data-del-hold")}`, { method: "DELETE" });
+        await deleteHolding(btn.getAttribute("data-del-hold"));
         showToast("已删除持仓记录", "good");
         loadHoldings();
       });
@@ -127,9 +130,13 @@ export function bindHoldingEvents() {
       return;
     }
     try {
-      await apiFetch("/api/holdings", {
-        method: "POST",
-        body: { market_hash_name: mhn, buy_platform: plat, buy_price: price, quantity: qty, trade_lock_days: lockDays, note },
+      await createHolding({
+        market_hash_name: mhn,
+        buy_platform: plat,
+        buy_price: price,
+        quantity: qty,
+        trade_lock_days: lockDays,
+        note,
       });
       showToast("已记入冷却账本", "good");
       const nEl = document.getElementById("holdingNote");
@@ -158,12 +165,9 @@ export function bindHoldingEvents() {
     const sp = document.getElementById("sellSteamPrice").value;
     const netOv = document.getElementById("sellNetOverride").value;
     try {
-      await apiFetch(`/api/holdings/${id}/sell`, {
-        method: "POST",
-        body: {
-          sold_steam_price: sp ? Number(sp) : null,
-          sold_net_proceeds: netOv ? Number(netOv) : null,
-        },
+      await sellHolding(id, {
+        sold_steam_price: sp ? Number(sp) : null,
+        sold_net_proceeds: netOv ? Number(netOv) : null,
       });
       closeModal("sellModal");
       showToast("已结单并计算实得折数", "good");
@@ -177,15 +181,12 @@ export function bindHoldingEvents() {
     e.preventDefault();
     const id = document.getElementById("editHoldingId").value;
     try {
-      await apiFetch(`/api/holdings/${id}`, {
-        method: "PATCH",
-        body: {
-          buy_platform: document.getElementById("editHoldingPlatform").value,
-          buy_price: Number(document.getElementById("editHoldingPrice").value),
-          quantity: Math.max(1, Number(document.getElementById("editHoldingQty").value) || 1),
-          trade_lock_days: Math.max(0, Number(document.getElementById("editHoldingLockDays").value) || 7),
-          note: document.getElementById("editHoldingNote").value || "",
-        },
+      await updateHolding(id, {
+        buy_platform: document.getElementById("editHoldingPlatform").value,
+        buy_price: Number(document.getElementById("editHoldingPrice").value),
+        quantity: Math.max(1, Number(document.getElementById("editHoldingQty").value) || 1),
+        trade_lock_days: Math.max(0, Number(document.getElementById("editHoldingLockDays").value) || 7),
+        note: document.getElementById("editHoldingNote").value || "",
       });
       closeModal("editHoldingModal");
       showToast("持仓已更新", "good");

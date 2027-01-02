@@ -1,0 +1,275 @@
+/* ==========================================================================
+   Style 2: Material 3 现代动态风 (material-3 / Expressive tokens & tonal hierarchy)
+   - Expanded Navigation Rail (236px) with full-pill secondary-container Active Indicator
+   - ZERO card shadows at rest: depth purely from 5-tier Tonal Surface Containers
+   - Full-pill buttons/badges (9999px), morphing connected buttons, inverse Snackbar
+   - Seed color: Teal #006A6A
+   ========================================================================== */
+
+[data-ui-style="material3"] {
+  --font-sans: "Roboto Flex", "Roboto", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-display: "Roboto Flex", "Roboto", "Noto Sans SC", sans-serif;
+  --font-mono: "Roboto Mono", ui-monospace, Consolas, monospace;
+
+  --radius-xs: 8px;
+  --radius-sm: 12px;
+  --radius-md: 16px;
+  --radius-lg: 20px;
+  --radius-full: 9999px;
+
+  --sidebar-w: 236px;
+  --topbar-h: 64px;
+  --dur-fast: 200ms;
+  --dur-mid: 350ms;
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+}
+
+[data-ui-style="material3"][data-theme="light"] {
+  --md-primary: #006a6a;
+  --md-on-primary: #ffffff;
+  --md-primary-container: #9cf1f0;
+  --md-on-primary-container: #002020;
+  --md-secondary: #4a6363;
+  --md-secondary-container: #cce8e7;
+  --md-on-secondary-container: #051f1f;
+  --md-tertiary: #4b607c;
+  --md-tertiary-container: #d3e4ff;
+  --md-error: #ba1a1a;
+  --md-error-container: #ffdad6;
+  --md-on-error-container: #410002;
+  --md-inverse-surface: #2b3231;
+  --md-inverse-on-surface: #ecf2f0;
+  --md-surface-lowest: #ffffff;
+  --md-surface-low: #eef5f3;
+  --md-surface-container: #e8efed;
+  --md-surface-high: #e2e9e7;
+  --md-surface-highest: #dce4e2;
+
+  --bg-canvas: #f4fbf9;
+  --bg-surface: var(--md-surface-low);
+  --bg-subtle: var(--md-surface-highest);
+  --bg-elevated: var(--md-surface-container);
+  --bg-sidebar: var(--md-surface-container);
+  --bg-hover: rgba(0, 106, 106, 0.08);
+  --bg-active: var(--md-secondary-container);
+
+  --text-primary: #161d1c;
+  --text-secondary: #3f4948;
+  --text-muted: #566160;
+  --text-inverse: #ffffff;
+
+  --accent: var(--md-primary);
+  --accent-hover: #005454;
+  --accent-soft: var(--md-secondary-container);
+  --accent-text: #006a6a;
+
+  --signal-good: #146c2e;
+  --signal-good-bg: #c4eed0;
+  --signal-warn: #7c5800;
+  --signal-warn-bg: #ffdea6;
+  --signal-danger: var(--md-error);
+  --signal-danger-bg: var(--md-error-container);
+  --signal-info: var(--md-tertiary);
+  --signal-info-bg: var(--md-tertiary-container);
+
+  --border-hairline: #bec9c8;
+  --border-control: #6f7978;
+  --backdrop: rgba(22, 29, 28, 0.42);
+
+  /* MD3: flat tonal cards at rest, shadows only for floating dialogs/snackbars */
+  --shadow-card: none;
+  --shadow-card-hover: 0 1px 3px rgba(0, 0, 0, 0.14), 0 4px 8px 3px rgba(0, 0, 0, 0.06);
+  --shadow-modal: 0 4px 8px 3px rgba(0, 0, 0, 0.15), 0 1px 3px rgba(0, 0, 0, 0.22);
+  --shadow-toast: 0 3px 5px -1px rgba(0, 0, 0, 0.20), 0 6px 10px 0 rgba(0, 0, 0, 0.14);
+
+  --chart-steam: #006a6a;
+  --chart-uuyp: #146c2e;
+  --chart-buff: #7c5800;
+  --chart-c5: #4b607c;
+  --chart-grid: rgba(111, 121, 120, 0.24);
+  --chart-text: #3f4948;
+}
+
+[data-ui-style="material3"][data-theme="dark"] {
+  --md-primary: #80d5d4;
+  --md-on-primary: #003737;
+  --md-primary-container: #004f4f;
+  --md-on-primary-container: #9cf1f0;
+  --md-secondary: #b0cccb;
+  --md-secondary-container: #324b4b;
+  --md-on-secondary-container: #cce8e7;
+  --md-tertiary: #b3c8e8;
+  --md-tertiary-container: #334863;
+  --md-error: #ffb4ab;
+  --md-error-container: #93000a;
+  --md-on-error-container: #ffdad6;
+  --md-inverse-surface: #dde4e2;
+  --md-inverse-on-surface: #2b3231;
+  --md-surface-lowest: #090f0e;
+  --md-surface-low: #161d1c;
+  --md-surface-container: #1a2120;
+  --md-surface-high: #252b2a;
+  --md-surface-highest: #2f3635;
+
+  --bg-canvas: #0e1514;
+  --bg-surface: var(--md-surface-container);
+  --bg-subtle: var(--md-surface-highest);
+  --bg-elevated: var(--md-surface-high);
+  --bg-sidebar: var(--md-surface-low);
+  --bg-hover: rgba(128, 213, 212, 0.10);
+  --bg-active: var(--md-secondary-container);
+
+  --text-primary: #dde4e2;
+  --text-secondary: #bec9c8;
+  --text-muted: #93a1a0;
+  --text-inverse: var(--md-on-primary);
+
+  --accent: var(--md-primary);
+  --accent-hover: #9cf1f0;
+  --accent-soft: var(--md-secondary-container);
+  --accent-text: var(--md-primary);
+
+  --signal-good: #6dd58c;
+  --signal-good-bg: #0f5223;
+  --signal-warn: #fbbc04;
+  --signal-warn-bg: #5d4000;
+  --signal-danger: var(--md-error);
+  --signal-danger-bg: var(--md-error-container);
+  --signal-info: var(--md-tertiary);
+  --signal-info-bg: var(--md-tertiary-container);
+
+  --border-hairline: #3f4948;
+  --border-control: #899392;
+  --backdrop: rgba(0, 0, 0, 0.62);
+
+  --shadow-card: none;
+  --shadow-card-hover: 0 2px 6px rgba(0, 0, 0, 0.36);
+  --shadow-modal: 0 8px 24px rgba(0, 0, 0, 0.56);
+  --shadow-toast: 0 6px 18px rgba(0, 0, 0, 0.50);
+
+  --chart-steam: #80d5d4;
+  --chart-uuyp: #6dd58c;
+  --chart-buff: #fbbc04;
+  --chart-c5: #b3c8e8;
+  --chart-grid: rgba(137, 147, 146, 0.24);
+  --chart-text: #bec9c8;
+}
+
+/* Expanded Navigation Rail */
+[data-ui-style="material3"] .sidebar {
+  border-right: none;
+  padding: var(--sp-5) var(--sp-3);
+}
+
+[data-ui-style="material3"] .nav-item {
+  border-radius: var(--radius-full);
+  height: 44px;
+  padding: 0 16px;
+  font-weight: 500;
+}
+
+[data-ui-style="material3"] .nav-item.active {
+  background-color: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+  font-weight: 600;
+}
+
+[data-ui-style="material3"] .topbar {
+  background-color: var(--bg-canvas);
+  border-bottom: none;
+}
+
+[data-ui-style="material3"] .topbar-title {
+  font-size: 20px;
+  font-weight: 550;
+  letter-spacing: -0.01em;
+}
+
+/* Full-pill buttons & expressive shape-morphing chips */
+[data-ui-style="material3"] .btn {
+  border-radius: var(--radius-full);
+  height: 36px;
+  padding: 0 18px;
+}
+
+[data-ui-style="material3"] .btn-sm {
+  height: 32px;
+  padding: 0 14px;
+}
+
+[data-ui-style="material3"] .btn-icon {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+}
+
+[data-ui-style="material3"] .btn-primary {
+  background-color: var(--md-primary);
+  color: var(--md-on-primary);
+}
+
+[data-ui-style="material3"] .seg-group,
+[data-ui-style="material3"] .style-switcher {
+  background: transparent;
+  border: none;
+  gap: 4px;
+  padding: 0;
+}
+
+[data-ui-style="material3"] .seg-btn,
+[data-ui-style="material3"] .style-pill {
+  background-color: var(--md-surface-high);
+  color: var(--text-secondary);
+  border-radius: 10px;
+  height: 32px;
+  padding: 0 13px;
+}
+
+[data-ui-style="material3"] .seg-btn.active,
+[data-ui-style="material3"] .style-pill.active,
+html[data-ui-style="material3"] .style-pill[data-ui-style-pick="material3"] {
+  background-color: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  border-radius: var(--radius-full);
+  box-shadow: none;
+}
+
+/* Flat tonal surface containers */
+[data-ui-style="material3"] .card,
+[data-ui-style="material3"] .kpi-card,
+[data-ui-style="material3"] .pick-card,
+[data-ui-style="material3"] .thermo-bar {
+  background-color: var(--bg-surface);
+  box-shadow: none;
+  border: 1px solid transparent;
+}
+
+[data-ui-style="material3"] .pick-metrics {
+  background-color: var(--md-surface-high);
+  border-radius: 16px;
+}
+
+[data-ui-style="material3"] .pick-metric {
+  background-color: var(--md-surface-lowest);
+  border-radius: 12px;
+}
+
+[data-ui-style="material3"] .input,
+[data-ui-style="material3"] .select {
+  border-radius: 12px;
+  border-color: var(--border-control);
+  background-color: var(--md-surface-lowest);
+}
+
+[data-ui-style="material3"] .modal {
+  border-radius: 28px;
+  background-color: var(--md-surface-high);
+}
+
+/* Inverse-surface Snackbar */
+[data-ui-style="material3"] .toast {
+  background-color: var(--md-inverse-surface);
+  color: var(--md-inverse-on-surface);
+  border-radius: 8px;
+  border-left: none;
+}
