@@ -1,0 +1,245 @@
+{
+  "steam_fee_cases": [
+    { "buyer_price": 0.03, "expected_net": 0.01, "expected_total_fee": 0.02 },
+    { "buyer_price": 1.00, "expected_net": 0.88, "expected_total_fee": 0.12 },
+    { "buyer_price": 10.00, "expected_net": 8.70, "expected_total_fee": 1.30 },
+    { "buyer_price": 56.09, "expected_net": 48.79, "expected_total_fee": 7.30 },
+    { "buyer_price": 115.00, "expected_net": 100.00, "expected_total_fee": 15.00 },
+    { "buyer_price": 500.00, "expected_net": 434.79, "expected_total_fee": 65.21 }
+  ],
+  "knife_ratio_cases": [
+    { "buy_price": 72.00, "steam_price": 115.00, "expected_ratio": 0.72 },
+    { "buy_price": 38.72, "steam_price": 56.09, "expected_ratio": 0.7936 },
+    { "buy_price": 0.0, "steam_price": 100.00, "expected_ratio": null }
+  ],
+  "scoring_cases": [
+    {
+      "id": "steady_ak_slate",
+      "snapshot": {
+        "market_hash_name": "AK-47 | Slate (Field-Tested)",
+        "name_cn": "AK-47 | 墨岩 (久经沙场)",
+        "category": "步枪",
+        "rarity": "受限",
+        "steam_sell_price": 100.1,
+        "steam_buy_price": 96.0,
+        "steam_sell_num": 180,
+        "steam_turnover_24h": 45,
+        "steam_avg_7d": 99.8,
+        "uuyp_sell_price": 63.0,
+        "uuyp_sell_num": 160,
+        "buff_sell_price": 64.0,
+        "buff_sell_num": 220,
+        "c5_sell_price": 64.5,
+        "c5_sell_num": 120,
+        "source": "steamdt"
+      },
+      "candles_spec": { "kind": "steady", "base": 100.0, "cash": 63.0, "days": 20, "source": "steamdt_kline" },
+      "expect": {
+        "risk_level": "low",
+        "dahc_eligible": true,
+        "liquidity_tier": "S",
+        "turnover_days_doi": 4.0,
+        "ratio_safe_7d_max": 0.80
+      }
+    },
+    {
+      "id": "trap_mp7_cheap",
+      "snapshot": {
+        "market_hash_name": "MP7 | Urban Hazard (Field-Tested)",
+        "name_cn": "MP7 | 都市危机 (久经沙场)",
+        "category": "微型冲锋枪",
+        "rarity": "军规级",
+        "steam_sell_price": 2.88,
+        "steam_sell_num": 314,
+        "uuyp_sell_price": 1.99,
+        "uuyp_sell_num": 65,
+        "buff_sell_price": 1.89,
+        "buff_sell_num": 42,
+        "c5_sell_price": 1.67,
+        "c5_sell_num": 48,
+        "source": "steamdt"
+      },
+      "candles_spec": { "kind": "flat", "base": 3.0, "cash": 1.8, "days": 4, "source": "steamdt_kline" },
+      "expect": {
+        "risk_level": "high",
+        "dahc_eligible": false,
+        "must_have_tags": ["低价分币税损耗"]
+      }
+    },
+    {
+      "id": "trap_cz75_short_hist_downtrend",
+      "snapshot": {
+        "market_hash_name": "CZ75-Auto | Polymer (Field-Tested)",
+        "name_cn": "CZ75 | 聚合物 (久经沙场)",
+        "category": "手枪",
+        "rarity": "军规级",
+        "steam_sell_price": 3.08,
+        "steam_sell_num": 584,
+        "uuyp_sell_price": 2.26,
+        "uuyp_sell_num": 126,
+        "buff_sell_price": 2.01,
+        "buff_sell_num": 79,
+        "c5_sell_price": 2.16,
+        "c5_sell_num": 112,
+        "change_1d_hint": -8.22,
+        "change_7d_hint": -8.64,
+        "change_30d_hint": -9.87,
+        "source": "steamdt"
+      },
+      "candles_spec": { "kind": "flat", "base": 3.08, "cash": 2.1, "days": 2, "source": "steamdt_kline" },
+      "expect": {
+        "risk_level": "high",
+        "dahc_eligible": false,
+        "must_have_tags": ["持续阴跌", "低价分币税损耗"]
+      }
+    },
+    {
+      "id": "trap_sticker_capsule",
+      "snapshot": {
+        "market_hash_name": "Community Sticker Capsule 1",
+        "name_cn": "1 号社区印花胶囊",
+        "category": "胶囊",
+        "rarity": "普通",
+        "steam_sell_price": 20.0,
+        "steam_buy_price": 19.0,
+        "steam_sell_num": 400,
+        "uuyp_sell_price": 13.0,
+        "uuyp_sell_num": 600,
+        "buff_sell_price": 13.2,
+        "buff_sell_num": 500,
+        "source": "steamdt"
+      },
+      "candles_spec": { "kind": "flat", "base": 20.0, "cash": 13.0, "days": 20, "source": "steamdt_kline" },
+      "expect": {
+        "risk_level": "high",
+        "dahc_eligible": false,
+        "must_have_tags": ["冷门杂项慢周转"]
+      }
+    },
+    {
+      "id": "trap_mac10_well_worn",
+      "snapshot": {
+        "market_hash_name": "MAC-10 | Tatter (Well-Worn)",
+        "name_cn": "MAC-10 | 烧尽 (破损不堪)",
+        "category": "微型冲锋枪",
+        "rarity": "受限",
+        "steam_sell_price": 39.59,
+        "steam_buy_price": 34.01,
+        "steam_sell_num": 12,
+        "buff_sell_price": 22.99,
+        "buff_sell_num": 12,
+        "uuyp_sell_price": 58.78,
+        "uuyp_sell_num": 8,
+        "source": "csqaq"
+      },
+      "candles_spec": { "kind": "flat", "base": 39.59, "cash": 23.0, "days": 20, "source": "csqaq" },
+      "expect": {
+        "risk_level": "high",
+        "dahc_eligible": false,
+        "must_have_tags": ["高磨损低流通", "跨平台异常低价"]
+      }
+    },
+    {
+      "id": "pins_series2_mixed_source_avg7d",
+      "snapshot": {
+        "market_hash_name": "Collectible Pins Capsule Series 2",
+        "name_cn": "系列 2 收藏胸章胶囊",
+        "category": "胶囊",
+        "rarity": "普通",
+        "steam_sell_price": 56.33,
+        "steam_buy_price": 47.4,
+        "steam_buy_updated_at": "2026-12-28T14:24:37+00:00",
+        "steam_price_updated_at": "2026-12-27T14:00:50+00:00",
+        "steam_avg_7d": 56.89,
+        "steam_sell_num": 59,
+        "uuyp_sell_price": 40.0,
+        "uuyp_sell_num": 19,
+        "uuyp_updated_at": "2026-12-28T14:24:37+00:00",
+        "buff_sell_price": 44.0,
+        "buff_sell_num": 29,
+        "buff_updated_at": "2026-12-28T14:24:37+00:00",
+        "c5_sell_price": 39.0,
+        "c5_sell_num": 296,
+        "c5_updated_at": "2026-12-27T14:00:50+00:00",
+        "source": "csqaq",
+        "snapshot_updated_at": "2026-12-28T14:24:37+00:00"
+      },
+      "candles_spec": { "kind": "flat", "base": 56.5, "cash": 39.0, "days": 20, "source": "steamdt_kline" },
+      "expect": {
+        "dahc_eligible": true,
+        "c5_stale": false,
+        "best_platform": "c5",
+        "tp_depth": 344,
+        "ratio_exec_max": 0.82,
+        "ratio_safe_7d_max": 0.85,
+        "ratio_buy_min": 0.90
+      }
+    },
+    {
+      "id": "csqaq_sparse_deep_allowed",
+      "snapshot": {
+        "market_hash_name": "AWP | Asiimov (Field-Tested)",
+        "name_cn": "AWP | 二西莫夫 (久经沙场)",
+        "category": "狙击枪",
+        "rarity": "隐秘",
+        "steam_sell_price": 200.0,
+        "steam_buy_price": 190.0,
+        "steam_sell_num": 198,
+        "uuyp_sell_price": 135.0,
+        "uuyp_sell_num": 300,
+        "buff_sell_price": 136.0,
+        "buff_sell_num": 400,
+        "source": "csqaq"
+      },
+      "candles_spec": { "kind": "sparse", "base": 200.0, "cash": 135.0, "days": 20, "null_indices": [8, 12, 15, 18], "source": "csqaq" },
+      "expect": {
+        "liquidity_tier_not": "D",
+        "must_not_have_tags": ["低流动性"]
+      }
+    },
+    {
+      "id": "steamdt_gap_demoted",
+      "snapshot": {
+        "market_hash_name": "AWP | Asiimov (Field-Tested)",
+        "name_cn": "AWP | 二西莫夫 (久经沙场)",
+        "category": "狙击枪",
+        "rarity": "隐秘",
+        "steam_sell_price": 200.0,
+        "steam_buy_price": 190.0,
+        "steam_sell_num": 198,
+        "uuyp_sell_price": 135.0,
+        "uuyp_sell_num": 300,
+        "buff_sell_price": 136.0,
+        "buff_sell_num": 400,
+        "source": "steamdt"
+      },
+      "candles_spec": { "kind": "sparse", "base": 200.0, "cash": 135.0, "days": 20, "null_indices": [8, 12, 15], "source": "steamdt_kline" },
+      "expect": {
+        "liquidity_tier": "D",
+        "must_have_tags": ["低流动性"]
+      }
+    },
+    {
+      "id": "mild_rebound_uptrend",
+      "snapshot": {
+        "market_hash_name": "AK-47 | Redline (Field-Tested)",
+        "name_cn": "AK-47 | 红线 (久经沙场)",
+        "category": "步枪",
+        "rarity": "保密",
+        "steam_sell_price": 191.4,
+        "steam_avg_7d": 188.0,
+        "steam_buy_price": 183.0,
+        "steam_sell_num": 150,
+        "uuyp_sell_price": 130.0,
+        "uuyp_sell_num": 300,
+        "buff_sell_price": 131.0,
+        "buff_sell_num": 300,
+        "source": "steamdt"
+      },
+      "candles_spec": { "kind": "linear", "start": 180.0, "step": 0.6, "cash": 130.0, "days": 20, "source": "steamdt_kline" },
+      "expect": {
+        "must_not_have_tags": ["高位偏贵", "Steam短期虚高", "高波动风险"]
+      }
+    }
+  ]
+}

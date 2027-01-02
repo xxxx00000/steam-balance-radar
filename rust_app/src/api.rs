@@ -12,11 +12,12 @@ use crate::scoring::{
     build_smart_picks_with_macro, compute_listing_guidance, goal_to_strategy, latest_market_regime,
     score_item, score_item_with_regime, snapshot_clearing_price, tier_rank,
 };
+use crate::static_assets;
 use crate::steam_fee::{calc_knife_ratio, calc_steam_net_proceeds};
 use crate::ui_host::UiLauncher;
 use axum::{
     extract::{Path, Query, State},
-    http::{header, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
     Json, Router,
@@ -28,22 +29,12 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-const STATIC_INDEX: &[u8] = include_bytes!("../../app/static/index.html");
-const STATIC_CSS: &[u8] = include_bytes!("../../app/static/styles.css");
-const STATIC_JS: &[u8] = include_bytes!("../../app/static/app.js");
-const STATIC_ICO: &[u8] = include_bytes!("../../app/static/assets/app_icon.ico");
-const STATIC_PNG: &[u8] = include_bytes!("../../app/static/assets/app_icon.png");
-
 const MASKED_PLACEHOLDER: &str = "********";
 
 #[derive(Clone)]
 pub struct AppState {
     pub sched: Arc<AppScheduler>,
     pub ui: Arc<UiLauncher>,
-}
-
-fn static_resp(content_type: &'static str, body: &'static [u8]) -> Response {
-    ([(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
 fn mask_secret(s: &str) -> String {
@@ -147,11 +138,7 @@ fn public_settings_view(sched: &AppScheduler) -> Value {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
-        .route("/", get(|| async { static_resp("text/html; charset=utf-8", STATIC_INDEX) }))
-        .route("/static/styles.css", get(|| async { static_resp("text/css; charset=utf-8", STATIC_CSS) }))
-        .route("/static/app.js", get(|| async { static_resp("application/javascript; charset=utf-8", STATIC_JS) }))
-        .route("/static/assets/app_icon.ico", get(|| async { static_resp("image/x-icon", STATIC_ICO) }))
-        .route("/static/assets/app_icon.png", get(|| async { static_resp("image/png", STATIC_PNG) }))
+        .merge(static_assets::static_router())
         .route("/api/health", get(health))
         .route("/api/internal/close-action", get(internal_close_action))
         .route("/api/internal/show-window", post(internal_show_window))
